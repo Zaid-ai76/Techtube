@@ -1,11 +1,11 @@
 "use client";
+/* eslint-disable react-hooks/refs */
 
 import Image from "next/image";
 import appPackage from "../package.json";
 import {
   Activity,
   ArrowUpRight,
-  Bell,
   Bookmark,
   BookmarkCheck,
   Check,
@@ -19,6 +19,9 @@ import {
   Home,
   Languages,
   LoaderCircle,
+  Menu,
+  Library,
+  ListVideo,
   LogOut,
   Moon,
   Pause,
@@ -74,7 +77,7 @@ import { InterestOnboarding } from "@/components/InterestOnboarding";
 
 type Theme = "dark" | "light";
 type TextScale = "small" | "normal" | "large";
-type Section = "home" | "tech-shots" | "ai-tools" | "saved" | "profile" | "settings";
+type Section = "home" | "tech-shots" | "sources" | "you" | "ai-tools" | "saved" | "profile" | "settings" | "watch" | "read";
 type NewsTab = "All" | "Videos" | "AI Tools" | "Future Tech" | "Big Launches";
 type SortOrder = "newest" | "oldest";
 type EngagementMetric = "likes" | "shares" | "bookmarks";
@@ -126,6 +129,8 @@ const STORAGE_KEYS = {
   engagements: "techtube:engagements:v1",
   speechVoice: "techtube:speech-voice:v1",
   readDays: "techtube:reading-days:v1",
+  followedSources: "techtube:followed-sources:v1",
+  sidebarCollapsed: "techtube:sidebar-collapsed:v1",
 };
 const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.bookmarks,
@@ -501,9 +506,9 @@ function ArticleCard({
         </div>
         <span className="article-source-credit">Source: {article.source}</span>
         <h3 className="news-title">
-          <a href={article.link} target="_blank" rel="noopener noreferrer" onClick={onRead}>
+          <button type="button" onClick={onRead}>
             {article.title}
-          </a>
+          </button>
         </h3>
         <p className="news-summary">
           {article.summary
@@ -671,6 +676,7 @@ function sendYouTubeCommand(
 
 function TechShotsFeed({
   videos,
+  initialVideoId,
   likedIds,
   savedIds,
   getCounts,
@@ -683,6 +689,7 @@ function TechShotsFeed({
   onExit,
 }: {
   videos: VideoStory[];
+  initialVideoId?: string | null;
   likedIds: Set<string>;
   savedIds: Set<string>;
   getCounts: (id: string) => EngagementCounts;
@@ -697,7 +704,10 @@ function TechShotsFeed({
   const rootRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const prefetchedMetadataRef = useRef(new Map<string, Pick<VideoStory, "videoId" | "title" | "source" | "publishedAt" | "link">>());
-  const [activeId, setActiveId] = useState<string | null>(() => videos[0]?.id ?? null);
+  const [activeId, setActiveId] = useState<string | null>(() => {
+    if (initialVideoId && videos.some((video) => video.id === initialVideoId)) return initialVideoId;
+    return videos[0]?.id ?? null;
+  });
   const [unmutedId, setUnmutedId] = useState<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const playerReadyIdRef = useRef<string | null>(null);
@@ -775,6 +785,12 @@ function TechShotsFeed({
       onWatch(warmedMetadata ? { ...activeVideo, ...warmedMetadata } : activeVideo);
     }
   }, [activeId, onWatch, videos]);
+
+  useEffect(() => {
+    if (!initialVideoId || !rootRef.current) return;
+    const target = rootRef.current.querySelector<HTMLElement>(`[data-reel-id="${CSS.escape(initialVideoId)}"]`);
+    target?.scrollIntoView({ block: "start", behavior: "auto" });
+  }, [initialVideoId]);
 
   return (
     <div className="tech-shots-screen" ref={rootRef} aria-label="Tech Shots">
@@ -874,87 +890,6 @@ function TechShotsFeed({
       })}
       {!videos.length && <div className="tech-shots-empty">No videos are available right now.</div>}
     </div>
-  );
-}
-
-function VideoPlayer({
-  video,
-  videos,
-  onClose,
-  onExplain,
-  onSelect,
-}: {
-  video: VideoStory;
-  videos: VideoStory[];
-  onClose: () => void;
-  onExplain: (video: VideoStory) => void;
-  onSelect: (video: VideoStory) => void;
-}) {
-  return (
-    <AnimatePresence>
-      <motion.div
-        className="modal-backdrop"
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        onClick={onClose}
-      >
-        <motion.section
-          className="video-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="video-dialog-title"
-          initial={{ opacity: 0, y: 32, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 24 }}
-          transition={{ type: "spring", damping: 28, stiffness: 280 }}
-          onClick={(event) => event.stopPropagation()}
-          drag="y"
-          dragConstraints={{ top: 0, bottom: 0 }}
-          onDragEnd={(_, info) => {
-            if (info.offset.y > 110) onClose();
-          }}
-        >
-          <div className="modal-grabber" aria-hidden="true" />
-          <div className="modal-heading">
-            <div>
-              <span className="modal-eyebrow">YOUTUBE VIDEO · SOURCE: {video.source}</span>
-              <h2 id="video-dialog-title">{video.title}</h2>
-            </div>
-            <button className="icon-action close-action" onClick={onClose} aria-label="Close video player">
-              <X size={20} />
-            </button>
-          </div>
-          <div className="video-frame">
-            <iframe
-              src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}`}
-              title={`${video.title} — ${video.source}`}
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              referrerPolicy="strict-origin-when-cross-origin"
-              allowFullScreen
-            />
-          </div>
-          <a className="external-video-link" href={video.link} target="_blank" rel="noopener noreferrer">
-            Open on YouTube ↗ <ArrowUpRight size={15} />
-          </a>
-          <button className="button-secondary video-explain-button" onClick={() => onExplain(video)}>
-            <Sparkles size={16} /> AI Explain in Simple English / Hindi
-          </button>
-          <div className="up-next-list">
-            <h3>Up next</h3>
-            {videos.filter((item) => item.id !== video.id).slice(0, 4).map((item) => (
-              <button key={item.id} className="up-next-item" onClick={() => onSelect(item)}>
-                <span className="up-next-thumb">
-                  <Image src={item.thumbnail} alt="" fill unoptimized sizes="120px" />
-                  <CirclePlay size={22} />
-                </span>
-                <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}</small></span>
-              </button>
-            ))}
-          </div>
-        </motion.section>
-      </motion.div>
-    </AnimatePresence>
   );
 }
 
@@ -1148,6 +1083,8 @@ export default function TechTubeApp() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [theme, persistTheme] = usePersistentValue(STORAGE_KEYS.theme, "dark", parseTheme);
   const [textScale, persistTextScale] = usePersistentValue(STORAGE_KEYS.textScale, "normal", parseTextScale);
+  const [sidebarCollapsed, persistSidebarCollapsed] = usePersistentValue(STORAGE_KEYS.sidebarCollapsed, false, (value) => value === "true");
+  const [followedSources, persistFollowedSources] = usePersistentValue(STORAGE_KEYS.followedSources, [] as string[], parseStringArray, JSON.stringify);
   const [bookmarks, persistBookmarks] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.bookmarks, profileId), EMPTY_ARTICLES, parseBookmarks, JSON.stringify);
   const [savedVideos, persistSavedVideos] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.savedVideos, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
   const [likedVideos, persistLikedVideos] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.likedVideos, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
@@ -1171,6 +1108,8 @@ export default function TechTubeApp() {
   const [sortOrder, setSortOrder] = useState<SortOrder>("newest");
   const [visibleCount, setVisibleCount] = useState(18);
   const [selectedVideo, setSelectedVideo] = useState<VideoStory | null>(null);
+  const [selectedArticle, setSelectedArticle] = useState<Article | null>(null);
+  const [techShotsStartId, setTechShotsStartId] = useState<string | null>(null);
   const [explainTarget, setExplainTarget] = useState<Article | null>(null);
   const [legalOpen, setLegalOpen] = useState(false);
   const [explanations, setExplanations] = useState<Record<string, string>>({});
@@ -1558,6 +1497,20 @@ export default function TechTubeApp() {
   const openVideo = (video: VideoStory) => {
     recordVideoWatch(video);
     setSelectedVideo(video);
+    setSelectedArticle(null);
+    setSection("watch");
+  };
+
+  const openTechShot = (video: VideoStory) => {
+    setTechShotsStartId(video.id);
+    setSection("tech-shots");
+  };
+
+  const openArticle = (article: Article) => {
+    recordArticleRead();
+    setSelectedArticle(article);
+    setSelectedVideo(null);
+    setSection("read");
   };
 
   const requestAccountSync = () => {
@@ -1883,6 +1836,14 @@ export default function TechTubeApp() {
     }
   };
 
+  const toggleFollowSource = (source: string) => {
+    const following = followedSources.includes(source);
+    const next = following
+      ? followedSources.filter((item) => item !== source)
+      : [...followedSources, source];
+    if (persistFollowedSources(next)) showToast(following ? `Unfollowed ${source}` : `Following ${source}`);
+  };
+
   const openSection = (nextSection: Section) => {
     if (nextSection !== section && speechSessionRef.current) stopSpeech();
     if (nextSection === "profile" && !user) {
@@ -1891,15 +1852,16 @@ export default function TechTubeApp() {
       return;
     }
     setSection(nextSection);
+    if (nextSection !== "watch") setSelectedVideo(null);
+    if (nextSection !== "read") setSelectedArticle(null);
     if (nextSection === "home") setActiveTab("All");
   };
 
   const navItems: { id: Section; label: string; icon: typeof Home }[] = [
     { id: "home", label: "Home", icon: Home },
     { id: "tech-shots", label: "Tech Shots", icon: Clapperboard },
-    { id: "ai-tools", label: "AI Tools", icon: Sparkles },
-    { id: "saved", label: "Saved", icon: Bookmark },
-    { id: "profile", label: "Profile", icon: UserRound },
+    { id: "sources", label: "Sources", icon: ListVideo },
+    { id: "you", label: "You", icon: Library },
     { id: "settings", label: "Settings", icon: Settings },
   ];
 
@@ -1910,17 +1872,6 @@ export default function TechTubeApp() {
   };
   const isSavedView = section === "saved";
   const showNewsSection = section === "home" || isSavedView;
-
-  const themeToggle = (
-    <button
-      className="header-icon-button"
-      onClick={() => setThemeAndPersist(theme === "dark" ? "light" : "dark")}
-      aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-      title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-    >
-      {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-    </button>
-  );
 
   const sizeControl = (
     <div className="text-size-control" role="group" aria-label="Text size">
@@ -1934,6 +1885,14 @@ export default function TechTubeApp() {
     <div className={`tech-app theme-${theme} type-${textScale}`} data-theme={theme}>
       <div className="app-shell">
         <header className="site-header">
+          <button
+            className="header-icon-button sidebar-menu-button"
+            onClick={() => persistSidebarCollapsed(!sidebarCollapsed)}
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            <Menu size={20} />
+          </button>
           <button className="brand-lockup" onClick={() => openSection("home")} aria-label="TechTube home">
             <Image src="/techtube-logo.svg" alt="" width={40} height={40} className="brand-mark" />
             <span className="brand-copy">
@@ -1941,49 +1900,82 @@ export default function TechTubeApp() {
               <span className="brand-subtitle">TECH · NEWS · VIDEO</span>
             </span>
           </button>
-          <nav className="desktop-nav" aria-label="Main navigation">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  className={`desktop-nav-item ${section === item.id ? "nav-active" : ""}`}
-                  onClick={() => openSection(item.id)}
-                >
-                  <Icon size={16} />
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
+          <label className="youtube-search">
+            <Search size={18} />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={search}
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setVisibleCount(18);
+              }}
+              placeholder="Search TechTube"
+              aria-label="Search TechTube"
+            />
+            {search && (
+              <button type="button" onClick={() => setSearch("")} aria-label="Clear search">
+                <X size={16} />
+              </button>
+            )}
+          </label>
           <div className="header-tools">
-            <button
-              className="header-icon-button"
-              onClick={() => {
-                openSection("home");
-                window.requestAnimationFrame(() => searchInputRef.current?.focus());
-              }}
-              aria-label="Search stories"
-              title="Search"
-            >
-              <Search size={19} strokeWidth={2} />
+            <button className="header-icon-button" onClick={() => void loadNews(true)} disabled={refreshing} aria-label="Refresh feeds" title="Refresh feeds">
+              <RefreshCw size={18} className={refreshing ? "spin" : ""} />
             </button>
-            <button
-              className="header-icon-button"
-              onClick={() => {
-                openSection("home");
-                window.requestAnimationFrame(() => document.getElementById("trending-title")?.scrollIntoView({ behavior: "smooth" }));
-              }}
-              aria-label="View breaking stories"
-              title="Breaking"
-            >
-              <Bell size={19} strokeWidth={2} />
+            <button className="header-icon-button" onClick={playMorningTopFive} disabled={!articles.length} aria-label="Play AI morning brief" title="AI Brief">
+              <Sparkles size={18} />
             </button>
-            {themeToggle}
+            <button className="header-avatar" onClick={() => openSection("you")} aria-label="Open Your library">
+              {user?.name?.charAt(0).toUpperCase() ?? "Y"}
+            </button>
           </div>
         </header>
 
-        <main className="main-content">
+        <div className="youtube-chip-bar" role="group" aria-label="Browse categories">
+          {["All", "For You", "AI", "Mobile", "Gadgets", "Coding", "Startups", "Cybersecurity", "Space", "Latest"].map((chip) => (
+            <button
+              key={chip}
+              className={chip === "All" && section === "home" ? "youtube-chip active" : "youtube-chip"}
+              onClick={() => {
+                setSection("home");
+                if (chip === "For You") setFeedMode("for-you");
+                else if (chip === "Latest") setFeedMode("latest");
+                if (chip === "AI") {
+                  setActiveTab("AI Tools");
+                  setSearch("");
+                }
+                else if (chip === "All") {
+                  setActiveTab("All");
+                  setSearch("");
+                }
+                else setSearch(chip === "For You" || chip === "Latest" ? "" : chip);
+              }}
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
+
+        <div className={`youtube-layout ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+          <aside className="desktop-sidebar" aria-label="Primary navigation">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  className={`sidebar-item ${active ? "sidebar-active" : ""}`}
+                  onClick={() => openSection(item.id)}
+                  title={sidebarCollapsed ? item.label : undefined}
+                >
+                  <Icon size={21} strokeWidth={active ? 2.2 : 1.8} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </aside>
+          <main className="main-content">
           {offline && (
             <div className="offline-banner" role="status">
               <span className="offline-dot" /> Offline Mode — showing cached stories and saved items
@@ -2146,6 +2138,27 @@ export default function TechTubeApp() {
                     </section>
                   )}
 
+                  {!isSavedView && activeTab === "All" && videos.length > 0 && (
+                    <section className="tech-shots-shelf" aria-labelledby="tech-shots-shelf-title">
+                      <div className="section-heading">
+                        <div>
+                          <div className="eyebrow"><Zap size={14} /> VERTICAL TECH</div>
+                          <h2 id="tech-shots-shelf-title">Tech Shots</h2>
+                        </div>
+                        <button className="text-link-button" onClick={() => openSection("tech-shots")}>Open feed <ArrowUpRight size={14} /></button>
+                      </div>
+                      <div className="tech-shots-shelf-rail">
+                        {visibleVideos.slice(0, 10).map((video) => (
+                          <button className="tech-shot-preview" key={video.id} onClick={() => openTechShot(video)} aria-label={`Open Tech Shot: ${video.title}`}>
+                            <span className="tech-shot-preview-art"><Image src={video.thumbnail} alt="" fill unoptimized sizes="180px" /><span className="tech-shot-play"><CirclePlay size={22} /></span></span>
+                            <strong>{truncate(video.title, 58)}</strong>
+                            <small>{video.source}</small>
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+
                   <div className="content-toolbar">
                     <label className="search-field">
                       <Search size={18} />
@@ -2260,7 +2273,7 @@ export default function TechTubeApp() {
                           reducedMotion={Boolean(reduceMotion)}
                           onSave={() => toggleBookmark(article)}
                           onLike={() => toggleArticleLike(article)}
-                          onRead={recordArticleRead}
+                          onRead={() => openArticle(article)}
                           onExplain={() => openExplanation(article)}
                           onListen={() => {
                             if (speakingId === article.id) toggleSpeechPlayback();
@@ -2336,6 +2349,7 @@ export default function TechTubeApp() {
           ) : section === "tech-shots" ? (
             <TechShotsFeed
               videos={videos}
+              initialVideoId={techShotsStartId}
               likedIds={likedVideoSet}
               savedIds={savedVideoSet}
               getCounts={getCounts}
@@ -2347,6 +2361,137 @@ export default function TechTubeApp() {
               onWatch={recordVideoWatch}
               onExit={() => openSection("home")}
             />
+          ) : section === "watch" && selectedVideo ? (
+            <section className="watch-view">
+              <div className="watch-primary">
+                <div className="watch-frame">
+                  <iframe
+                    src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(selectedVideo.videoId)}?autoplay=0&playsinline=1&rel=0&modestbranding=1`}
+                    title={`${selectedVideo.title} — ${selectedVideo.source}`}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allowFullScreen
+                  />
+                </div>
+                <div className="watch-meta">
+                  <h1>{selectedVideo.title}</h1>
+                  <div className="watch-channel-row">
+                    <div className="watch-channel">
+                      <ChannelAvatar source={selectedVideo.source} image={selectedVideo.channelAvatar} />
+                      <div><strong>{selectedVideo.source}</strong><span>Official tech channel</span></div>
+                    </div>
+                    <button
+                      className={`follow-button ${followedSources.includes(selectedVideo.source) ? "following" : ""}`}
+                      onClick={() => toggleFollowSource(selectedVideo.source)}
+                    >
+                      {followedSources.includes(selectedVideo.source) ? "Following" : "Follow"}
+                    </button>
+                  </div>
+                  <div className="watch-action-row">
+                    <button onClick={() => toggleVideoCollection(selectedVideo, likedVideos, persistLikedVideos, "likes")}><Heart size={18} /> Like</button>
+                    <button onClick={() => void shareVideo(selectedVideo)}><Share2 size={18} /> Share</button>
+                    <button onClick={() => toggleVideoCollection(selectedVideo, savedVideos, persistSavedVideos, "bookmarks")}><Bookmark size={18} /> Save</button>
+                    <button onClick={() => explainVideo(selectedVideo)}><Sparkles size={18} /> AI Explain</button>
+                    <button onClick={() => speakText(`${selectedVideo.title}. ${selectedVideo.summary}`, `video:${selectedVideo.id}`)}><Headphones size={18} /> Listen</button>
+                  </div>
+                  <details className="watch-description" open>
+                    <summary>Description</summary>
+                    <p>{truncate(selectedVideo.summary, 150)}</p>
+                    <p className="ai-summary-label">Source snippet from the publisher RSS feed · AI Summary (Generated from RSS headline &amp; snippet)</p>
+                    <a href={selectedVideo.link} target="_blank" rel="noopener noreferrer">Read Full Article on {selectedVideo.source} ↗</a>
+                  </details>
+                </div>
+              </div>
+              <aside className="watch-up-next">
+                <h2>Up Next</h2>
+                {videos.filter((item) => item.id !== selectedVideo.id).slice(0, 8).map((item) => (
+                  <button key={item.id} className="up-next-item" onClick={() => openVideo(item)}>
+                    <span className="up-next-thumb"><Image src={item.thumbnail} alt="" fill unoptimized sizes="160px" /><CirclePlay size={22} /></span>
+                    <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}</small></span>
+                  </button>
+                ))}
+              </aside>
+            </section>
+          ) : section === "read" && selectedArticle ? (
+            <section className="watch-view read-view">
+              <div className="watch-primary">
+                <div className="read-hero"><ArticleArtwork article={selectedArticle} /></div>
+                <div className="watch-meta">
+                  <h1>{selectedArticle.title}</h1>
+                  <div className="watch-channel-row">
+                    <div className="watch-channel"><span className={`channel-avatar ${sourceClass(selectedArticle.source)}`}>{selectedArticle.source.slice(0, 2).toUpperCase()}</span><div><strong>{selectedArticle.source}</strong><span>{relativeTime(selectedArticle.publishedAt)}</span></div></div>
+                    <button className={`follow-button ${followedSources.includes(selectedArticle.source) ? "following" : ""}`} onClick={() => toggleFollowSource(selectedArticle.source)}>
+                      {followedSources.includes(selectedArticle.source) ? "Following" : "Follow"}
+                    </button>
+                  </div>
+                  <div className="watch-action-row">
+                    <button onClick={() => toggleArticleLike(selectedArticle)}><Heart size={18} /> Like</button>
+                    <button onClick={() => void shareArticle(selectedArticle)}><Share2 size={18} /> Share</button>
+                    <button onClick={() => toggleBookmark(selectedArticle)}><Bookmark size={18} /> Save</button>
+                    <button onClick={() => openExplanation(selectedArticle)}><Sparkles size={18} /> AI Explain</button>
+                    <button onClick={() => speakText(`${selectedArticle.title}. ${selectedArticle.summary}`, selectedArticle.id)}><Headphones size={18} /> Listen</button>
+                  </div>
+                  <details className="watch-description" open>
+                    <summary>Description</summary>
+                    <p>{truncate(selectedArticle.summary, 150)}</p>
+                    <p className="ai-summary-label">AI Summary (Generated from RSS headline &amp; snippet)</p>
+                    <a href={selectedArticle.link} target="_blank" rel="noopener noreferrer">Read Full Article on {selectedArticle.source} ↗</a>
+                  </details>
+                </div>
+              </div>
+              <aside className="watch-up-next">
+                <h2>Up Next</h2>
+                {articles.filter((item) => item.id !== selectedArticle.id).slice(0, 8).map((item) => (
+                  <button key={item.id} className="up-next-item" onClick={() => openArticle(item)}>
+                    <span className="up-next-thumb"><CategoryGlyph category={item.category} /></span>
+                    <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}</small></span>
+                  </button>
+                ))}
+              </aside>
+            </section>
+          ) : section === "sources" ? (
+            <section className="sources-view">
+              <div className="special-heading-row"><div><span className="eyebrow">SUBSCRIBED SOURCES</span><h2>Sources</h2></div></div>
+              <div className="source-avatar-rail">
+                {[...SOURCE_NAMES, ...["Fireship", "Two Minute Papers", "OpenAI", "Google"]].map((source) => (
+                  <article className="source-avatar-card" key={source}>
+                    <span className={`source-circle ${sourceClass(source)}`}>{source.slice(0, 2).toUpperCase()}</span>
+                    <strong>{source}</strong>
+                    <button className={followedSources.includes(source) ? "following" : ""} onClick={() => toggleFollowSource(source)}>
+                      {followedSources.includes(source) ? "Following" : "Follow"}
+                    </button>
+                  </article>
+                ))}
+              </div>
+              <div className="source-filtered-feed">
+                <div className="story-section-heading"><div><span className="eyebrow">YOUR SOURCES</span><h2>Followed feed</h2></div><span className="story-count">{followedSources.length} followed</span></div>
+                {(() => {
+                  const followedArticles = followedSources.length
+                    ? articles.filter((article) => followedSources.includes(article.source))
+                    : articles.slice(0, 18);
+                  return followedArticles.length ? (
+                    <div className="news-grid">{followedArticles.slice(0, 18).map((article) => (
+                      <ArticleCard key={article.id} article={article} saved={savedIds.has(article.id)} liked={likedArticleSet.has(article.id)} counts={getCounts(article.id)} speaking={speakingId === article.id} feedback={shareFeedback === article.id} reducedMotion={Boolean(reduceMotion)}
+                        onSave={() => toggleBookmark(article)} onLike={() => toggleArticleLike(article)} onRead={() => openArticle(article)}
+                        onExplain={() => openExplanation(article)} onListen={() => speakText(`${article.title}. ${article.summary}`, article.id)}
+                        onShare={() => void shareArticle(article)} />
+                    ))}</div>
+                  ) : <div className="empty-panel"><h3>No followed articles yet.</h3><p>Follow a source to personalize this feed.</p></div>;
+                })()}
+              </div>
+            </section>
+          ) : section === "you" ? (
+            <section className="library-view">
+              <div className="library-profile">
+                <span className="library-avatar">{user?.name?.charAt(0).toUpperCase() ?? "Y"}</span>
+                <div><span className="eyebrow">YOUR TECHTUBE</span><h1>{user?.name ?? "Guest"}<span>.</span></h1><p>Local Device Account / Test Mode · data stays in this browser.</p></div>
+                <button className="button-secondary" onClick={() => openSection("settings")}><Settings size={16} /> Settings</button>
+              </div>
+              <div className="library-stats"><article><strong>{bookmarks.length + savedVideos.length}</strong><span>Saved</span></article><article><strong>{likedArticles.length + likedVideos.length}</strong><span>Liked</span></article><article><strong>{readingStreak}</strong><span>Day streak</span></article></div>
+              <section className="library-section"><div className="story-section-heading"><div><span className="eyebrow">WATCH & READ</span><h2>History</h2></div></div><div className="history-carousel">{videoActivity.length ? videoActivity.map((video) => <VideoCard key={video.id} video={video} onPlay={() => openVideo(video)} counts={getCounts(video.id)} liked={likedVideoSet.has(video.id)} saved={savedVideoSet.has(video.id)} onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")} onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")} onShare={() => void shareVideo(video)} />) : <div className="quiet-empty">Your watched videos will appear here.</div>}</div></section>
+              <section className="library-section"><div className="story-section-heading"><div><span className="eyebrow">SAVED FOR LATER</span><h2>Watch & Read Later</h2></div></div><div className="saved-library-grid">{bookmarks.slice(0, 12).length ? bookmarks.slice(0, 12).map((article) => <button className="library-list-item" key={article.id} onClick={() => openArticle(article)}><span>{article.source}</span><strong>{article.title}</strong></button>) : <div className="quiet-empty">Saved stories and videos will appear here.</div>}</div></section>
+              <div className="library-links"><button onClick={() => openSection("settings")}><Settings size={18} /> Settings</button><button onClick={() => openSection("settings")}><Activity size={18} /> System Status</button><button onClick={() => void handlePilotFeedback()}><Share2 size={18} /> 10-Day Test Feedback</button></div>
+            </section>
           ) : section === "ai-tools" ? (
             <section className="special-section tools-section">
               <div className="eyebrow"><Sparkles size={14} /> BUILT FOR UNDERSTANDING</div>
@@ -2516,7 +2661,8 @@ export default function TechTubeApp() {
               </div>
             </section>
           )}
-        </main>
+          </main>
+        </div>
 
         <footer className="site-footer">
           <span><Radio size={14} /> TECHTUBE</span>
@@ -2558,14 +2704,20 @@ export default function TechTubeApp() {
       )}
 
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
-        {navItems.map((item) => {
+        {[
+          { id: "home" as Section, label: "Home", icon: Home, action: () => openSection("home") },
+          { id: "tech-shots" as Section, label: "Tech Shots", icon: Clapperboard, action: () => openSection("tech-shots") },
+          { id: "ai-tools" as Section, label: "AI Brief", icon: Sparkles, action: () => articles.length ? playMorningTopFive() : openSection("ai-tools") },
+          { id: "sources" as Section, label: "Sources", icon: ListVideo, action: () => openSection("sources") },
+          { id: "you" as Section, label: "You", icon: Library, action: () => openSection("you") },
+        ].map((item) => {
           const Icon = item.icon;
           const active = section === item.id;
           return (
             <button
               key={item.id}
               className={`mobile-nav-item ${active ? "mobile-nav-active" : ""}`}
-              onClick={() => openSection(item.id)}
+              onClick={item.action}
               aria-current={active ? "page" : undefined}
             >
               <span className="mobile-nav-icon"><Icon size={19} strokeWidth={active ? 2.2 : 1.8} /></span>
@@ -2593,17 +2745,6 @@ export default function TechTubeApp() {
         )}
       </AnimatePresence>
 
-      <AnimatePresence>
-        {selectedVideo && (
-          <VideoPlayer
-            video={selectedVideo}
-            videos={videos}
-            onClose={() => setSelectedVideo(null)}
-            onExplain={explainVideo}
-            onSelect={(video) => openVideo(video)}
-          />
-        )}
-      </AnimatePresence>
 
       <AnimatePresence>
         {legalOpen && <LegalDialog onClose={() => setLegalOpen(false)} />}
