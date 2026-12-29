@@ -1,47 +1,21 @@
 import Parser from "rss-parser";
-import type { Article, NewsCategory, NewsPayload, VideoStory } from "@/lib/types";
+import type {
+  Article,
+  FreshnessTier,
+  NewsCategory,
+  NewsPayload,
+  NewsTopic,
+  StoryPlatform,
+  VideoStory,
+} from "@/lib/types";
+import {
+  ARTICLE_FEEDS,
+  NEWS_SOURCE_NAMES,
+  VIDEO_FEEDS,
+  VIDEO_SOURCE_NAMES,
+} from "@/lib/news-feeds";
 
 export const revalidate = 900;
-
-const ARTICLE_FEEDS = [
-  { source: "OpenAI News", url: "https://openai.com/news/rss.xml" },
-  {
-    source: "Google AI Blog",
-    url: "https://blog.google/innovation-and-ai/technology/ai/rss/",
-  },
-  { source: "Hugging Face", url: "https://huggingface.co/blog/feed.xml" },
-  { source: "MarkTechPost", url: "https://www.marktechpost.com/feed/" },
-  {
-    source: "MIT Technology Review AI",
-    url: "https://www.technologyreview.com/topic/artificial-intelligence/feed/",
-  },
-  {
-    source: "The Verge AI",
-    url: "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
-  },
-  { source: "TechCrunch", url: "https://techcrunch.com/feed/" },
-  { source: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/index" },
-  { source: "Hacker News", url: "https://hnrss.org/frontpage" },
-] as const;
-
-const VIDEO_FEEDS = [
-  {
-    source: "Fireship",
-    url: "https://www.youtube.com/feeds/videos.xml?channel_id=UCsBjURrPoezykLs9EqgamOA",
-  },
-  {
-    source: "Two Minute Papers",
-    url: "https://www.youtube.com/feeds/videos.xml?channel_id=UCbfYPyITQ-7l4upoX8nvctg",
-  },
-  {
-    source: "OpenAI",
-    url: "https://www.youtube.com/feeds/videos.xml?channel_id=UCXZCJLdBC09xxGZ6gcdrc6A",
-  },
-  {
-    source: "Google",
-    url: "https://www.youtube.com/feeds/videos.xml?channel_id=UCK8sQmJBp8GCxrOtXWBpyEA",
-  },
-] as const;
 
 type RawItem = {
   title?: string;
@@ -191,6 +165,74 @@ function stableId(source: string, link: string): string {
   return `${source}:${link}`;
 }
 
+function normalizedUrl(value: string): string {
+  const url = new URL(value);
+  url.hash = "";
+  url.hostname = url.hostname.toLowerCase().replace(/^www\./, "");
+  for (const key of Array.from(url.searchParams.keys())) {
+    if (/^(utm_.+|fbclid|gclid|ref|ref_src|source)$/i.test(key)) {
+      url.searchParams.delete(key);
+    }
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+  return url.toString();
+}
+
+function validRssHubBaseUrl(): string {
+  const raw = process.env.RSSHUB_BASE_URL?.trim();
+  if (!raw) throw new Error("RSSHUB_BASE_URL is not configured");
+  const url = new URL(raw);
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("RSSHUB_BASE_URL must use HTTP or HTTPS");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+function feedFreshness(forceRefresh: boolean, beta = false): FreshnessTier {
+  if (beta) return "beta";
+  return forceRefresh ? "live" : "cached";
+}
+
+function headlineTokens(title: string): Set<string> {
+  const ignored = new Set(["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"]);
+  return new Set(
+    title.toLowerCase().replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((token) => token.length > 1 && !ignored.has(token)),
+  );
+}
+
+function similarHeadline(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  const smaller = left.size <= right.size ? left : right;
+  const larger = smaller === left ? right : left;
+  if (smaller.size < 4 || larger.size - smaller.size > 1) return false;
+  let shared = 0;
+  smaller.forEach((token) => {
+    if (larger.has(token)) shared += 1;
+  });
+  return shared / smaller.size >= 0.85;
+}
+
+function dedupeItems<T extends { source: string; link: string; title: string }>(
+  items: T[],
+): T[] {
+  const seenUrls = new Set<string>();
+  const seenHeadlines: Array<{ source: string; tokens: Set<string> }> = [];
+  return items.filter((item) => {
+    const url = normalizedUrl(item.link);
+    if (seenUrls.has(url)) return false;
+    const tokens = headlineTokens(item.title);
+    if (seenHeadlines.some((seen) =>
+      seen.source !== item.source && similarHeadline(tokens, seen.tokens),
+    )) {
+      return false;
+    }
+    seenUrls.add(url);
+    seenHeadlines.push({ source: item.source, tokens });
+    return true;
+  });
+}
+
 async function fetchXml(url: string, forceRefresh: boolean): Promise<string> {
   const request = {
     headers: { "User-Agent": "TechTube/1.0 (technology news reader)" },
@@ -213,11 +255,12 @@ async function fetchArticles(
   try {
     const xml = await fetchXml(feed.url, forceRefresh);
     const parsed = await parser.parseString(xml);
-    const articles = parsed.items.slice(0, 40).flatMap((rawItem) => {
+    const articles = parsed.items.slice(0, 15).flatMap((rawItem) => {
       const item = rawItem as RawItem;
       const title = cleanArticleText(item.title);
       const link = normalizeUrl(item.link, feed.url);
       if (!title || !link) return [];
+      const platform: StoryPlatform = feed.platform ?? "web";
 
       let summary = rssPreview(item.contentSnippet);
       if (
@@ -237,6 +280,9 @@ async function fetchArticles(
         image: articleImage(item, feed.url),
         publishedAt: parsePublishedAt(item),
         category: categorize(title, summary),
+        topic: feed.topic,
+        platform,
+        freshnessTier: feedFreshness(forceRefresh),
       }];
     });
     return { source: feed.source, articles };
@@ -272,10 +318,27 @@ async function fetchVideos(
   forceRefresh: boolean,
 ): Promise<{ source: string; videos: VideoStory[]; error?: string }> {
   try {
-    const xml = await fetchXml(feed.url, forceRefresh);
+    let xml: string;
+    let usedRssHub = false;
+    try {
+      xml = await fetchXml(feed.url, forceRefresh);
+    } catch (directError) {
+      if (!process.env.RSSHUB_BASE_URL?.trim()) throw directError;
+      const base = validRssHubBaseUrl();
+      const channelId = new URL(feed.url).searchParams.get("channel_id");
+      if (!channelId) throw directError;
+      try {
+        xml = await fetchXml(`${base}/youtube/channel/${encodeURIComponent(channelId)}`, forceRefresh);
+        usedRssHub = true;
+      } catch (mirrorError) {
+        const directMessage = directError instanceof Error ? directError.message : "unknown error";
+        const mirrorMessage = mirrorError instanceof Error ? mirrorError.message : "unknown error";
+        throw new Error(`YouTube feed failed (${directMessage}); RSSHub fallback failed (${mirrorMessage})`);
+      }
+    }
     const parsed = await parser.parseString(xml);
     const channelAvatar = channelImageUrl(xml, feed.url);
-    const videos = parsed.items.slice(0, 20).flatMap((rawItem) => {
+    const videos = parsed.items.slice(0, 15).flatMap((rawItem) => {
       const item = rawItem as RawItem;
       const videoId = youtubeVideoId(item);
       const title = cleanArticleText(item.title);
@@ -294,6 +357,9 @@ async function fetchVideos(
         summary,
         thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         publishedAt: parsePublishedAt(item),
+        topic: feed.topic,
+        platform: "youtube" as const,
+        freshnessTier: feedFreshness(forceRefresh, usedRssHub),
       }];
     });
     return { source: feed.source, videos };
@@ -303,25 +369,222 @@ async function fetchVideos(
   }
 }
 
+type RssHubSocialResult = {
+  source: string;
+  articles: Article[];
+  error?: string;
+};
+
+async function fetchRssHubSocial(forceRefresh: boolean): Promise<RssHubSocialResult | null> {
+  const configured = Boolean(process.env.RSSHUB_BASE_URL?.trim());
+  if (!configured) return null;
+  const source = "RSSHub Social · #technology";
+  try {
+    const url = `${validRssHubBaseUrl()}/mastodon/hashtag/technology`;
+    const xml = await fetchXml(url, forceRefresh);
+    const parsed = await parser.parseString(xml);
+    const articles = parsed.items.slice(0, 15).flatMap((rawItem) => {
+      const item = rawItem as RawItem;
+      const title = cleanArticleText(item.title);
+      const link = normalizeUrl(item.link, url);
+      if (!title || !link) return [];
+      const summary = rssPreview(item.contentSnippet);
+      return [{
+        id: stableId(source, link),
+        title,
+        link,
+        source,
+        summary,
+        image: articleImage(item, url),
+        publishedAt: parsePublishedAt(item),
+        category: categorize(title, summary),
+        topic: "Gadgets" as NewsTopic,
+        platform: "social" as StoryPlatform,
+        freshnessTier: feedFreshness(forceRefresh, true),
+      }];
+    });
+    return { source, articles };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown RSSHub error";
+    return { source, articles: [], error: `${source}: ${message}` };
+  }
+}
+
+type YouTubeApiResponse = {
+  items?: Array<{
+    id?: string;
+    snippet?: {
+      title?: string;
+      description?: string;
+      publishedAt?: string;
+      channelTitle?: string;
+      channelId?: string;
+      thumbnails?: Record<string, { url?: string }>;
+    };
+  }>;
+};
+
+type YouTubeApiResult = {
+  source: string;
+  videos: VideoStory[];
+  error?: string;
+};
+
+async function fetchYouTubeTrending(forceRefresh: boolean): Promise<YouTubeApiResult | null> {
+  const apiKey = process.env.YOUTUBE_API_KEY?.trim();
+  if (!apiKey) return null;
+  const source = "YouTube Trending";
+  try {
+    const url = new URL("https://www.googleapis.com/youtube/v3/videos");
+    url.search = new URLSearchParams({
+      part: "snippet",
+      chart: "mostPopular",
+      regionCode: "US",
+      videoCategoryId: "28",
+      maxResults: "15",
+      key: apiKey,
+    }).toString();
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(10_000),
+      ...(forceRefresh ? { cache: "no-store" as const } : { next: { revalidate } }),
+    });
+    if (!response.ok) throw new Error(`YouTube API returned HTTP ${response.status}`);
+    const result = await response.json() as YouTubeApiResponse;
+    const videos = (result.items ?? []).flatMap((item) => {
+      const videoId = item.id?.trim();
+      const title = cleanArticleText(item.snippet?.title);
+      if (!videoId || !/^[\w-]{11}$/.test(videoId) || !title) return [];
+      const thumbnails = item.snippet?.thumbnails ?? {};
+      const thumbnail = thumbnails.maxres?.url ?? thumbnails.high?.url ??
+        thumbnails.medium?.url ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+      const description = rssPreview(item.snippet?.description);
+      const parsedDate = item.snippet?.publishedAt
+        ? Date.parse(item.snippet.publishedAt)
+        : NaN;
+      return [{
+        id: videoId,
+        videoId,
+        title,
+        link: `https://www.youtube.com/watch?v=${videoId}`,
+        source: item.snippet?.channelTitle?.trim() || source,
+        channelAvatar: null,
+        summary: description,
+        thumbnail,
+        publishedAt: Number.isFinite(parsedDate) ? new Date(parsedDate).toISOString() : null,
+        topic: "Gadgets" as NewsTopic,
+        platform: "youtube" as StoryPlatform,
+        freshnessTier: feedFreshness(forceRefresh),
+      }];
+    });
+    return { source, videos };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown YouTube API error";
+    return { source, videos: [], error: `${source}: ${message}` };
+  }
+}
+
+function storyHash(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function attachStoryClusters(articles: Article[], videos: VideoStory[]) {
+  const stories = [
+    ...articles.map((item) => ({ key: `article:${item.id}`, title: item.title })),
+    ...videos.map((item) => ({ key: `video:${item.id}`, title: item.title })),
+  ];
+  const groups: Array<{ clusterId: string; tokens: Set<string>; keys: string[] }> = [];
+  stories.forEach((story) => {
+    const tokens = headlineTokens(story.title);
+    const group = groups.find((candidate) => similarHeadline(tokens, candidate.tokens));
+    if (group) group.keys.push(story.key);
+    else groups.push({
+      clusterId: `story-${storyHash([...tokens].sort().join(" "))}`,
+      tokens,
+      keys: [story.key],
+    });
+  });
+  const clusterIds = new Map(
+    groups
+      .filter((group) => group.keys.length > 1)
+      .flatMap((group) => group.keys.map((key) => [key, group.clusterId] as const)),
+  );
+  return {
+    articles: articles.map((item) => ({
+      ...item,
+      ...(clusterIds.has(`article:${item.id}`)
+        ? { clusterId: clusterIds.get(`article:${item.id}`) }
+        : {}),
+    })),
+    videos: videos.map((item) => ({
+      ...item,
+      ...(clusterIds.has(`video:${item.id}`)
+        ? { clusterId: clusterIds.get(`video:${item.id}`) }
+        : {}),
+    })),
+  };
+}
+
 export async function getNews(forceRefresh = false): Promise<NewsPayload> {
-  const [articleResults, videoResults] = await Promise.all([
-    Promise.all(ARTICLE_FEEDS.map((feed) => fetchArticles(feed, forceRefresh))),
-    Promise.all(VIDEO_FEEDS.map((feed) => fetchVideos(feed, forceRefresh))),
+  const [settledArticles, settledVideos, optionalResults] = await Promise.all([
+    Promise.allSettled(ARTICLE_FEEDS.map((feed) => fetchArticles(feed, forceRefresh))),
+    Promise.allSettled(VIDEO_FEEDS.map((feed) => fetchVideos(feed, forceRefresh))),
+    Promise.allSettled([fetchRssHubSocial(forceRefresh), fetchYouTubeTrending(forceRefresh)]),
   ]);
-  const articles = articleResults
+  const articleResults = settledArticles.map((result, index) => {
+    if (result.status === "fulfilled") return result.value;
+    const source = ARTICLE_FEEDS[index].source;
+    const message = result.reason instanceof Error ? result.reason.message : "Unknown feed error";
+    return { source, articles: [], error: `${source}: ${message}` };
+  });
+  const videoResults = settledVideos.map((result, index) => {
+    if (result.status === "fulfilled") return result.value;
+    const source = VIDEO_FEEDS[index].source;
+    const message = result.reason instanceof Error ? result.reason.message : "Unknown feed error";
+    return { source, videos: [], error: `${source} videos: ${message}` };
+  });
+  const socialResult = optionalResults[0].status === "fulfilled"
+    ? optionalResults[0].value
+    : {
+      source: "RSSHub Social · #technology",
+      articles: [],
+      error: `RSSHub Social: ${optionalResults[0].reason instanceof Error ? optionalResults[0].reason.message : "Unknown error"}`,
+    };
+  if (socialResult) articleResults.push(socialResult);
+  const youtubeTrending = optionalResults[1].status === "fulfilled"
+    ? optionalResults[1].value
+    : {
+      source: "YouTube Trending",
+      videos: [],
+      error: `YouTube Trending: ${optionalResults[1].reason instanceof Error ? optionalResults[1].reason.message : "Unknown error"}`,
+    };
+  if (youtubeTrending) videoResults.push(youtubeTrending);
+  const dedupedArticles = dedupeItems(articleResults
     .flatMap((result) => result.articles)
     .sort((left, right) => {
       const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
       const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
       return rightTime - leftTime;
-    });
-  const videos = videoResults
+    }));
+  const dedupedVideos = dedupeItems(videoResults
     .flatMap((result) => result.videos)
     .sort((left, right) => {
       const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
       const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
       return rightTime - leftTime;
-    });
+    }));
+  const { articles, videos } = attachStoryClusters(dedupedArticles, dedupedVideos);
+  const newsSourceNames = [
+    ...NEWS_SOURCE_NAMES,
+    ...(process.env.RSSHUB_BASE_URL?.trim() ? ["RSSHub Social · #technology"] : []),
+  ];
+  const videoSourceNames = [
+    ...VIDEO_SOURCE_NAMES,
+    ...(process.env.YOUTUBE_API_KEY?.trim() ? ["YouTube Trending"] : []),
+  ];
 
   return {
     articles,
@@ -332,6 +595,10 @@ export async function getNews(forceRefresh = false): Promise<NewsPayload> {
     activeVideoSources: videoResults
       .filter((result) => !result.error)
       .map((result) => result.source),
+    newsSourceNames,
+    videoSourceNames,
+    newsFeedCount: newsSourceNames.length,
+    videoFeedCount: videoSourceNames.length,
     errors: [...articleResults, ...videoResults]
       .flatMap((result) => (result.error ? [result.error] : [])),
     updatedAt: new Date().toISOString(),

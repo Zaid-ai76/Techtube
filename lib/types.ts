@@ -4,6 +4,18 @@ export type NewsCategory =
   | "Big Launches"
   | "AI & Tech";
 
+export type NewsTopic =
+  | "AI"
+  | "Mobile"
+  | "Gadgets"
+  | "Coding"
+  | "Startups"
+  | "Cybersecurity"
+  | "Space";
+
+export type StoryPlatform = "web" | "youtube" | "social" | "community";
+export type FreshnessTier = "live" | "cached" | "beta";
+
 export type Article = {
   id: string;
   title: string;
@@ -13,6 +25,10 @@ export type Article = {
   image: string | null;
   publishedAt: string | null;
   category: NewsCategory;
+  topic?: NewsTopic;
+  platform?: StoryPlatform;
+  freshnessTier?: FreshnessTier;
+  clusterId?: string;
 };
 
 export type VideoStory = {
@@ -25,6 +41,10 @@ export type VideoStory = {
   summary: string;
   thumbnail: string;
   publishedAt: string | null;
+  topic?: NewsTopic;
+  platform?: StoryPlatform;
+  freshnessTier?: FreshnessTier;
+  clusterId?: string;
 };
 
 export type NewsPayload = {
@@ -32,6 +52,10 @@ export type NewsPayload = {
   videos: VideoStory[];
   activeSources: string[];
   activeVideoSources: string[];
+  newsSourceNames: string[];
+  videoSourceNames: string[];
+  newsFeedCount: number;
+  videoFeedCount: number;
   errors: string[];
   updatedAt: string;
 };
