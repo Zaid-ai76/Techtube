@@ -416,8 +416,9 @@ function usePersistentValue<T>(
 }
 
 async function requestNews(signal: AbortSignal, refresh = false): Promise<NewsPayload> {
-  const response = await fetch("/api/news", {
-    method: refresh ? "POST" : "GET",
+  const url = refresh ? `/api/news?refresh=1&_t=${Date.now()}` : "/api/news";
+  const response = await fetch(url, {
+    method: "GET",
     cache: refresh ? "no-store" : "default",
     signal,
   });
@@ -1148,8 +1149,11 @@ export default function TechTubeApp() {
   } = useAuth();
   const profileId = user?.id ?? null;
   const [payload, setPayload] = useState<NewsPayload | null>(null);
+  const payloadRef = useRef<NewsPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [feedShuffleSeed, setFeedShuffleSeed] = useState(0);
+  const [seenIds, setSeenIds] = useState<string[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [offline, setOffline] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -1207,6 +1211,9 @@ export default function TechTubeApp() {
   const activeSpeechVoiceRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const lastRefreshAtRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
+  const seenStorageKey = `techtube:seen:${profileId ?? "guest"}`;
 
   const showToast = useCallback((message: string, action?: ToastAction) => {
     setToastMessage(message);
@@ -1217,6 +1224,31 @@ export default function TechTubeApp() {
       setToastAction(null);
     }, action ? 5_000 : 2_500);
   }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const stored = window.sessionStorage.getItem(seenStorageKey);
+        setSeenIds(stored ? parseStringArray(stored) : []);
+      } catch {
+        setSeenIds([]);
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [seenStorageKey]);
+
+  const markSeen = useCallback((id: string) => {
+    setSeenIds((current) => {
+      if (current.includes(id)) return current;
+      const next = [id, ...current].slice(0, 500);
+      try {
+        window.sessionStorage.setItem(seenStorageKey, JSON.stringify(next));
+      } catch {
+        // The current view still ranks correctly if session storage is unavailable.
+      }
+      return next;
+    });
+  }, [seenStorageKey]);
 
   const selectedVoice = useMemo(
     () => chooseNarrationVoice(speechVoices, speechVoiceUri),
@@ -1231,12 +1263,30 @@ export default function TechTubeApp() {
     if (!manual) setLoading(true);
     try {
       const fresh = await requestNews(controller.signal, manual);
+      const previous = payloadRef.current;
+      const previousIds = new Set([
+        ...(previous?.articles.map((item) => item.id) ?? []),
+        ...(previous?.videos.map((item) => item.id) ?? []),
+      ]);
+      const newCount = [
+        ...fresh.articles.map((item) => item.id),
+        ...fresh.videos.map((item) => item.id),
+      ].filter((id) => !previousIds.has(id)).length;
+      payloadRef.current = fresh;
       setPayload(fresh);
       writeCachedNews(fresh);
       setOffline(!navigator.onLine);
+      lastRefreshAtRef.current = Date.now();
+      if (manual) {
+        setFeedShuffleSeed(Date.now());
+        showToast(newCount
+          ? `Updated • ${newCount} new stories`
+          : "You're caught up • feed reshuffled");
+      }
     } catch (error) {
       const cached = readCachedNews();
       if (cached) {
+        payloadRef.current = cached;
         setPayload(cached);
         setOffline(!navigator.onLine);
         setLoadError(navigator.onLine
@@ -1252,31 +1302,39 @@ export default function TechTubeApp() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 35_000);
+    lastRefreshAtRef.current = Date.now();
     const cached = readCachedNews();
     if (cached) window.setTimeout(() => {
-      if (active) setPayload((current) => current ?? cached);
+      if (active) {
+        payloadRef.current ??= cached;
+        setPayload((current) => current ?? cached);
+      }
     }, 0);
     window.setTimeout(() => {
       if (active) setOffline(!navigator.onLine);
     }, 0);
-    void requestNews(controller.signal)
+    void requestNews(controller.signal, true)
       .then((data) => {
         if (!active) return;
         setLoadError(null);
+        payloadRef.current = data;
         setPayload(data);
         writeCachedNews(data);
         setOffline(!navigator.onLine);
+        lastRefreshAtRef.current = Date.now();
+        setFeedShuffleSeed(Date.now());
       })
       .catch((error: unknown) => {
         if (!active) return;
         const fallback = cached ?? readCachedNews();
         if (fallback) {
+          payloadRef.current = fallback;
           setPayload(fallback);
           setOffline(!navigator.onLine);
           setLoadError(navigator.onLine
@@ -1301,6 +1359,21 @@ export default function TechTubeApp() {
       window.clearTimeout(timer);
     };
   }, []);
+
+  useEffect(() => {
+    const refreshWhenReturning = () => {
+      if (
+        document.visibilityState === "visible" &&
+        navigator.onLine &&
+        Date.now() - lastRefreshAtRef.current >= 5 * 60_000
+      ) {
+        lastRefreshAtRef.current = Date.now();
+        void loadNews(true);
+      }
+    };
+    document.addEventListener("visibilitychange", refreshWhenReturning);
+    return () => document.removeEventListener("visibilitychange", refreshWhenReturning);
+  }, [loadNews]);
 
   useEffect(() => {
     if (!authReady || onboardingComplete) return;
@@ -1471,16 +1544,22 @@ export default function TechTubeApp() {
         `${article.title} ${article.summary} ${article.source}`.toLowerCase().includes(needle),
       );
     }
-    return rankByTopicAffinity(list, interests, feedMode, sortOrder, downgradedSources);
-  }, [activeTab, articles, bookmarks, dismissedItems, downgradedSources, feedMode, interests, search, section, sortOrder, sourceFilter]);
+    return rankByTopicAffinity(list, interests, feedMode, sortOrder, downgradedSources, {
+      seenIds: new Set(seenIds),
+      shuffleSeed: feedShuffleSeed,
+    });
+  }, [activeTab, articles, bookmarks, dismissedItems, downgradedSources, feedMode, feedShuffleSeed, interests, search, section, seenIds, sortOrder, sourceFilter]);
   const visibleVideos = useMemo(() => {
     const needle = search.trim().toLowerCase();
     const filtered = [...videos]
       .filter((video) => !dismissedItems.includes(video.id))
       .filter((video) => sourceFilter === "All sources" || video.source === sourceFilter)
       .filter((video) => !needle || `${video.title} ${video.summary} ${video.source}`.toLowerCase().includes(needle));
-    return rankByTopicAffinity(filtered, interests, feedMode, sortOrder, downgradedSources);
-  }, [dismissedItems, downgradedSources, feedMode, interests, search, sortOrder, sourceFilter, videos]);
+    return rankByTopicAffinity(filtered, interests, feedMode, sortOrder, downgradedSources, {
+      seenIds: new Set(seenIds),
+      shuffleSeed: feedShuffleSeed,
+    });
+  }, [dismissedItems, downgradedSources, feedMode, feedShuffleSeed, interests, search, seenIds, sortOrder, sourceFilter, videos]);
   const completedUpNextIds = useMemo(
     () => new Set([...watchHistory.map((video) => video.id), ...readArticleIds]),
     [readArticleIds, watchHistory],
@@ -1544,6 +1623,7 @@ export default function TechTubeApp() {
   };
 
   const recordArticleRead = (articleId?: string) => {
+    if (articleId) markSeen(articleId);
     const today = new Date().toISOString().slice(0, 10);
     if (!readDays.includes(today) && !persistReadDays([today, ...readDays].slice(0, 365))) {
       setStorageWarning("Reading history could not be saved in this browser.");
@@ -1640,10 +1720,11 @@ export default function TechTubeApp() {
   };
 
   const recordVideoWatch = useCallback((video: VideoStory) => {
+    markSeen(video.id);
     if (watchHistory[0]?.id === video.id) return;
     const next = [video, ...watchHistory.filter((item) => item.id !== video.id)].slice(0, 30);
     if (!persistWatchHistory(next)) setStorageWarning("Watch history could not be saved to this browser.");
-  }, [persistWatchHistory, watchHistory]);
+  }, [markSeen, persistWatchHistory, watchHistory]);
 
   const openVideo = (video: VideoStory) => {
     recordVideoWatch(video);
@@ -2164,7 +2245,31 @@ export default function TechTubeApp() {
               );
             })}
           </aside>
-          <main className="main-content">
+          <main
+            className="main-content"
+            onTouchStart={(event) => {
+              touchStartYRef.current =
+                section === "home" && event.touches.length === 1 && window.scrollY <= 0
+                  ? event.touches[0]?.clientY ?? null
+                  : null;
+            }}
+            onTouchEnd={(event) => {
+              const startY = touchStartYRef.current;
+              touchStartYRef.current = null;
+              const endY = event.changedTouches[0]?.clientY;
+              if (
+                startY !== null &&
+                endY !== undefined &&
+                section === "home" &&
+                window.scrollY <= 0 &&
+                endY - startY >= 90 &&
+                navigator.onLine &&
+                !refreshing
+              ) {
+                void loadNews(true);
+              }
+            }}
+          >
           {offline && (
             <div className="offline-banner" role="status">
               <span className="offline-dot" /> Offline Mode — showing cached stories and saved items

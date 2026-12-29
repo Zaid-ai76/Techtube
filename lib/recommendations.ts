@@ -22,6 +22,20 @@ const TOPIC_TERMS: Record<TopicId, RegExp> = {
 
 export type TopicScores = Partial<Record<TopicId, number>>;
 
+export type FeedRankingOptions = {
+  seenIds?: ReadonlySet<string>;
+  shuffleSeed?: number;
+};
+
+function seededOrder(id: string, seed: number): number {
+  let hash = (2166136261 ^ seed) >>> 0;
+  for (let index = 0; index < id.length; index += 1) {
+    hash ^= id.charCodeAt(index);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash;
+}
+
 export function getTopicsForText(text: string): TopicId[] {
   return TOPIC_OPTIONS
     .filter((topic) => TOPIC_TERMS[topic.id].test(text))
@@ -38,16 +52,22 @@ export function lowerTopicScores(scores: TopicScores, text: string, amount = 2):
   return next;
 }
 
-export function rankByTopicAffinity<T extends { title: string; summary: string; publishedAt: string | null }>(
+export function rankByTopicAffinity<T extends { id: string; title: string; summary: string; publishedAt: string | null }>(
   items: T[],
   scores: TopicScores,
   mode: "for-you" | "latest",
   order: "newest" | "oldest" = "newest",
   sourcePenalties: Record<string, number> = {},
+  options: FeedRankingOptions = {},
 ): T[] {
   return [...items].sort((left, right) => {
     const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
     const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
+    if (options.seenIds) {
+      const seenDifference =
+        Number(options.seenIds.has(left.id)) - Number(options.seenIds.has(right.id));
+      if (seenDifference) return seenDifference;
+    }
     const sourceScore = (item: T) => {
       const source = "source" in item && typeof item.source === "string" ? item.source : "";
       return sourcePenalties[source] ?? 0;
@@ -60,6 +80,14 @@ export function rankByTopicAffinity<T extends { title: string; summary: string; 
     }
     const sourceDifference = sourceScore(left) - sourceScore(right);
     if (sourceDifference) return sourceDifference;
+    if (options.shuffleSeed !== undefined) {
+      const leftHour = Math.floor(leftTime / 3_600_000);
+      const rightHour = Math.floor(rightTime / 3_600_000);
+      if (leftHour === rightHour) {
+        return seededOrder(left.id, options.shuffleSeed) -
+          seededOrder(right.id, options.shuffleSeed);
+      }
+    }
     return order === "newest" ? rightTime - leftTime : leftTime - rightTime;
   });
 }

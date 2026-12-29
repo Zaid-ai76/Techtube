@@ -213,7 +213,7 @@ async function fetchArticles(
   try {
     const xml = await fetchXml(feed.url, forceRefresh);
     const parsed = await parser.parseString(xml);
-    const articles = parsed.items.flatMap((rawItem) => {
+    const articles = parsed.items.slice(0, 40).flatMap((rawItem) => {
       const item = rawItem as RawItem;
       const title = cleanArticleText(item.title);
       const link = normalizeUrl(item.link, feed.url);
@@ -275,7 +275,7 @@ async function fetchVideos(
     const xml = await fetchXml(feed.url, forceRefresh);
     const parsed = await parser.parseString(xml);
     const channelAvatar = channelImageUrl(xml, feed.url);
-    const videos = parsed.items.flatMap((rawItem) => {
+    const videos = parsed.items.slice(0, 20).flatMap((rawItem) => {
       const item = rawItem as RawItem;
       const videoId = youtubeVideoId(item);
       const title = cleanArticleText(item.title);
