@@ -28,21 +28,38 @@ export function getTopicsForText(text: string): TopicId[] {
     .map((topic) => topic.id);
 }
 
+export function lowerTopicScores(scores: TopicScores, text: string, amount = 2): TopicScores {
+  const next = { ...scores };
+  getTopicsForText(text).forEach((topic) => {
+    const updated = Math.max(0, (next[topic] ?? 0) - amount);
+    if (updated === 0) delete next[topic];
+    else next[topic] = updated;
+  });
+  return next;
+}
+
 export function rankByTopicAffinity<T extends { title: string; summary: string; publishedAt: string | null }>(
   items: T[],
   scores: TopicScores,
   mode: "for-you" | "latest",
   order: "newest" | "oldest" = "newest",
+  sourcePenalties: Record<string, number> = {},
 ): T[] {
   return [...items].sort((left, right) => {
     const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
     const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
+    const sourceScore = (item: T) => {
+      const source = "source" in item && typeof item.source === "string" ? item.source : "";
+      return sourcePenalties[source] ?? 0;
+    };
     if (mode === "for-you") {
       const affinity = (item: T) => getTopicsForText(`${item.title} ${item.summary}`)
         .reduce((total, topic) => total + (scores[topic] ?? 0), 0);
       const scoreDifference = affinity(right) - affinity(left);
       if (scoreDifference) return scoreDifference;
     }
+    const sourceDifference = sourceScore(left) - sourceScore(right);
+    if (sourceDifference) return sourceDifference;
     return order === "newest" ? rightTime - leftTime : leftTime - rightTime;
   });
 }

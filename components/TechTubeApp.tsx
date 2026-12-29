@@ -36,6 +36,7 @@ import {
   Share2,
   Sparkles,
   Sun,
+  ThumbsDown,
   TrendingUp,
   Video,
   UserRound,
@@ -67,6 +68,7 @@ import {
   TOPIC_OPTIONS,
   getTopicsForText,
   rankByTopicAffinity,
+  lowerTopicScores,
   type TopicId,
   type TopicScores,
 } from "@/lib/recommendations";
@@ -90,6 +92,8 @@ type SpeechSession = {
   label: string;
   resumeAt: number;
 };
+type ToastAction = { label: string; run: () => void };
+type SourcePenalties = Record<string, number>;
 const EMPTY_ENGAGEMENTS: EngagementMap = {};
 const EMPTY_TOPIC_SCORES: TopicScores = {};
 const NEWS_CACHE_KEY = "techtube:news-cache:v1";
@@ -131,6 +135,10 @@ const STORAGE_KEYS = {
   readDays: "techtube:reading-days:v1",
   followedSources: "techtube:followed-sources:v1",
   sidebarCollapsed: "techtube:sidebar-collapsed:v1",
+  dismissedItems: "techtube:dismissed-items:v1",
+  downgradedSources: "techtube:downgraded-sources:v1",
+  recentSearches: "techtube:recent-searches:v1",
+  readArticles: "techtube:read-articles:v1",
 };
 const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.bookmarks,
@@ -143,6 +151,10 @@ const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.engagements,
   STORAGE_KEYS.readDays,
   STORAGE_KEYS.geminiKey,
+  STORAGE_KEYS.dismissedItems,
+  STORAGE_KEYS.downgradedSources,
+  STORAGE_KEYS.recentSearches,
+  STORAGE_KEYS.readArticles,
 ] as const;
 const PROFILE_DATA_MIGRATION_KEY = "techtube:profile-data-migrated:v1";
 const EMPTY_ARTICLES: Article[] = [];
@@ -241,6 +253,54 @@ function parseStringArray(value: string): string[] {
   } catch {
     return [];
   }
+}
+
+function parseSourcePenalties(value: string): SourcePenalties {
+  try {
+    const stored: unknown = JSON.parse(value);
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+    return Object.fromEntries(
+      Object.entries(stored as Record<string, unknown>)
+        .filter((entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]) && entry[1] > 0),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function dedupeRecentSearches(queries: string[]): string[] {
+  const seen = new Set<string>();
+  return queries.flatMap((query) => {
+    const trimmed = query.trim();
+    const normalized = trimmed.toLocaleLowerCase();
+    if (!trimmed || seen.has(normalized)) return [];
+    seen.add(normalized);
+    return [trimmed];
+  }).slice(0, 5);
+}
+
+function rankUpNext<T extends { id: string; title: string; summary: string; source: string; publishedAt: string | null }>(
+  items: T[],
+  activeText: string,
+  completedIds: Set<string>,
+  followedSources: string[],
+): T[] {
+  const activeTopics = new Set(getTopicsForText(activeText));
+  return [...items].sort((left, right) => {
+    const completedDifference = Number(completedIds.has(left.id)) - Number(completedIds.has(right.id));
+    if (completedDifference) return completedDifference;
+    const topicScore = (item: T) => getTopicsForText(`${item.title} ${item.summary} ${"category" in item && typeof item.category === "string" ? item.category : ""}`)
+      .reduce((score, topic) => score + (activeTopics.has(topic) ? 1 : 0), 0);
+    const topicDifference = topicScore(right) - topicScore(left);
+    if (topicDifference) return topicDifference;
+    const followedDifference = Number(followedSources.includes(right.source)) - Number(followedSources.includes(left.source));
+    if (followedDifference) return followedDifference;
+    const timestamp = (value: string | null) => {
+      const parsed = value ? Date.parse(value) : 0;
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    return timestamp(right.publishedAt) - timestamp(left.publishedAt);
+  });
 }
 
 function parseTopicScores(value: string): TopicScores {
@@ -471,6 +531,7 @@ function ArticleCard({
   onListen,
   onShare,
   onRead,
+  onNotInterested,
 }: {
   article: Article;
   saved: boolean;
@@ -485,6 +546,7 @@ function ArticleCard({
   onListen: () => void;
   onShare: () => void;
   onRead: () => void;
+  onNotInterested: () => void;
 }) {
   return (
     <motion.article
@@ -554,6 +616,9 @@ function ArticleCard({
           >
             {saved ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}
           </button>
+          <button className="icon-action dismiss-action" onClick={onNotInterested} aria-label={`Not interested in ${article.title}`} title="Not interested">
+            <ThumbsDown size={17} />
+          </button>
         </div>
       </div>
     </motion.article>
@@ -583,6 +648,7 @@ function VideoCard({
   onLike,
   onSave,
   onShare,
+  onNotInterested,
 }: {
   video: VideoStory;
   onPlay: () => void;
@@ -592,6 +658,7 @@ function VideoCard({
   onLike: () => void;
   onSave: () => void;
   onShare: () => void;
+  onNotInterested?: () => void;
 }) {
   const [failed, setFailed] = useState(false);
   return (
@@ -644,6 +711,11 @@ function VideoCard({
           </button>
           <button onClick={onShare} aria-label={`Share ${video.title}`}><Share2 size={14} /> {counts.shares}</button>
         </div>
+        {onNotInterested && (
+          <button className="card-not-interested" onClick={onNotInterested}>
+            <ThumbsDown size={14} /> Not interested
+          </button>
+        )}
       </div>
     </motion.article>
   );
@@ -1081,10 +1153,15 @@ export default function TechTubeApp() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [offline, setOffline] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<ToastAction | null>(null);
   const [theme, persistTheme] = usePersistentValue(STORAGE_KEYS.theme, "dark", parseTheme);
   const [textScale, persistTextScale] = usePersistentValue(STORAGE_KEYS.textScale, "normal", parseTextScale);
   const [sidebarCollapsed, persistSidebarCollapsed] = usePersistentValue(STORAGE_KEYS.sidebarCollapsed, false, (value) => value === "true");
   const [followedSources, persistFollowedSources] = usePersistentValue(STORAGE_KEYS.followedSources, [] as string[], parseStringArray, JSON.stringify);
+  const [dismissedItems, persistDismissedItems] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.dismissedItems, profileId), [] as string[], parseStringArray, JSON.stringify);
+  const [downgradedSources, persistDowngradedSources] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.downgradedSources, profileId), {} as SourcePenalties, parseSourcePenalties, JSON.stringify);
+  const [recentSearches, persistRecentSearches] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.recentSearches, profileId), [] as string[], (value) => dedupeRecentSearches(parseStringArray(value)), JSON.stringify);
+  const [readArticleIds, persistReadArticleIds] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.readArticles, profileId), [] as string[], parseStringArray, JSON.stringify);
   const [bookmarks, persistBookmarks] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.bookmarks, profileId), EMPTY_ARTICLES, parseBookmarks, JSON.stringify);
   const [savedVideos, persistSavedVideos] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.savedVideos, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
   const [likedVideos, persistLikedVideos] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.likedVideos, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
@@ -1104,6 +1181,7 @@ export default function TechTubeApp() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingSelection, setOnboardingSelection] = useState<Set<TopicId>>(() => new Set());
   const [search, setSearch] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
   const [sourceFilter, setSourceFilter] = useState("All sources");
   const [sortOrder, setSortOrder] = useState<SortOrder>("newest");
   const [visibleCount, setVisibleCount] = useState(18);
@@ -1130,10 +1208,14 @@ export default function TechTubeApp() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((message: string) => {
+  const showToast = useCallback((message: string, action?: ToastAction) => {
     setToastMessage(message);
+    setToastAction(action ?? null);
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 2_500);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      setToastAction(null);
+    }, action ? 5_000 : 2_500);
   }, []);
 
   const selectedVoice = useMemo(
@@ -1360,7 +1442,9 @@ export default function TechTubeApp() {
     () => articles.filter(isRecent),
     [articles],
   );
-  const topArticles = freshArticles.length ? freshArticles.slice(0, 8) : articles.slice(0, 5);
+  const eligibleArticles = articles.filter((article) => !dismissedItems.includes(article.id));
+  const eligibleFreshArticles = freshArticles.filter((article) => !dismissedItems.includes(article.id));
+  const topArticles = eligibleFreshArticles.length ? eligibleFreshArticles.slice(0, 8) : eligibleArticles.slice(0, 5);
   const availableSources = useMemo(
     () => Array.from(new Set([...(payload?.activeSources ?? []), ...SOURCE_NAMES])),
     [payload?.activeSources],
@@ -1368,6 +1452,7 @@ export default function TechTubeApp() {
 
   const visibleArticles = useMemo(() => {
     let list = section === "saved" ? [...bookmarks] : [...articles];
+    list = list.filter((article) => !dismissedItems.includes(article.id));
     if (section === "saved") {
       list = [...bookmarks];
     } else if (activeTab === "Videos") {
@@ -1386,15 +1471,43 @@ export default function TechTubeApp() {
         `${article.title} ${article.summary} ${article.source}`.toLowerCase().includes(needle),
       );
     }
-    return rankByTopicAffinity(list, interests, feedMode, sortOrder);
-  }, [activeTab, articles, bookmarks, feedMode, interests, search, section, sortOrder, sourceFilter]);
+    return rankByTopicAffinity(list, interests, feedMode, sortOrder, downgradedSources);
+  }, [activeTab, articles, bookmarks, dismissedItems, downgradedSources, feedMode, interests, search, section, sortOrder, sourceFilter]);
   const visibleVideos = useMemo(() => {
     const needle = search.trim().toLowerCase();
     const filtered = [...videos]
+      .filter((video) => !dismissedItems.includes(video.id))
       .filter((video) => sourceFilter === "All sources" || video.source === sourceFilter)
       .filter((video) => !needle || `${video.title} ${video.summary} ${video.source}`.toLowerCase().includes(needle));
-    return rankByTopicAffinity(filtered, interests, feedMode, sortOrder);
-  }, [feedMode, interests, search, sortOrder, sourceFilter, videos]);
+    return rankByTopicAffinity(filtered, interests, feedMode, sortOrder, downgradedSources);
+  }, [dismissedItems, downgradedSources, feedMode, interests, search, sortOrder, sourceFilter, videos]);
+  const completedUpNextIds = useMemo(
+    () => new Set([...watchHistory.map((video) => video.id), ...readArticleIds]),
+    [readArticleIds, watchHistory],
+  );
+  const activeQueueStory = selectedVideo ?? selectedArticle;
+  const upNextItems = useMemo(() => {
+    if (!activeQueueStory) return [];
+    return rankUpNext(
+      [...videos, ...articles].filter((item) =>
+        item.id !== activeQueueStory.id && !dismissedItems.includes(item.id),
+      ),
+      `${activeQueueStory.title} ${activeQueueStory.summary} ${"category" in activeQueueStory ? activeQueueStory.category : ""}`,
+      completedUpNextIds,
+      followedSources,
+    ).slice(0, 8);
+  }, [activeQueueStory, articles, completedUpNextIds, dismissedItems, followedSources, videos]);
+  const renderUpNext = (item: Article | VideoStory) => isVideoStory(item) ? (
+    <button key={`video:${item.id}`} className="up-next-item" onClick={() => openVideo(item)}>
+      <span className="up-next-thumb"><Image src={item.thumbnail} alt="" fill unoptimized sizes="160px" /><CirclePlay size={22} /></span>
+      <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}{followedSources.includes(item.source) ? " · Following" : ""}</small></span>
+    </button>
+  ) : (
+    <button key={`article:${item.id}`} className="up-next-item" onClick={() => openArticle(item)}>
+      <span className="up-next-thumb up-next-article-thumb">{item.image ? <Image src={item.image} alt="" fill unoptimized sizes="160px" /> : <CategoryGlyph category={item.category} />}</span>
+      <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}{followedSources.includes(item.source) ? " · Following" : ""}</small></span>
+    </button>
+  );
 
   const setThemeAndPersist = (nextTheme: Theme) => {
     if (!persistTheme(nextTheme)) setStorageWarning("Browser storage is unavailable. Your theme may reset when you leave.");
@@ -1430,11 +1543,49 @@ export default function TechTubeApp() {
     if (!persistInterests(next)) setStorageWarning("Topic preferences could not be saved in this browser.");
   };
 
-  const recordArticleRead = () => {
+  const recordArticleRead = (articleId?: string) => {
     const today = new Date().toISOString().slice(0, 10);
     if (!readDays.includes(today) && !persistReadDays([today, ...readDays].slice(0, 365))) {
       setStorageWarning("Reading history could not be saved in this browser.");
     }
+    if (articleId && !readArticleIds.includes(articleId)) {
+      persistReadArticleIds([articleId, ...readArticleIds].slice(0, 500));
+    }
+  };
+
+  const markNotInterested = (item: Article | VideoStory) => {
+    if (dismissedItems.includes(item.id)) return;
+    const previousDismissed = dismissedItems;
+    const previousInterests = interests;
+    const previousSourcePenalties = downgradedSources;
+    const nextDismissed = [item.id, ...dismissedItems];
+    const nextInterests = lowerTopicScores(interests, `${item.title} ${item.summary}`);
+    const nextSourcePenalties = {
+      ...downgradedSources,
+      [item.source]: (downgradedSources[item.source] ?? 0) + 1,
+    };
+    if (
+      !persistDismissedItems(nextDismissed) ||
+      !persistInterests(nextInterests) ||
+      !persistDowngradedSources(nextSourcePenalties)
+    ) {
+      setStorageWarning("This feedback could not be saved in this browser.");
+      return;
+    }
+    if (selectedArticle?.id === item.id || selectedVideo?.id === item.id) {
+      setSelectedArticle(null);
+      setSelectedVideo(null);
+      setSection("home");
+    }
+    showToast("We’ll show you fewer stories like this.", {
+      label: "Undo",
+      run: () => {
+        persistDismissedItems(previousDismissed);
+        persistInterests(previousInterests);
+        persistDowngradedSources(previousSourcePenalties);
+        showToast("Recommendation restored");
+      },
+    });
   };
 
   const toggleBookmark = (article: Article) => {
@@ -1507,7 +1658,7 @@ export default function TechTubeApp() {
   };
 
   const openArticle = (article: Article) => {
-    recordArticleRead();
+    recordArticleRead(article.id);
     setSelectedArticle(article);
     setSelectedVideo(null);
     setSection("read");
@@ -1844,6 +1995,20 @@ export default function TechTubeApp() {
     if (persistFollowedSources(next)) showToast(following ? `Unfollowed ${source}` : `Following ${source}`);
   };
 
+  const submitSearch = () => {
+    const query = search.trim();
+    if (!query) return;
+    if (!persistRecentSearches(dedupeRecentSearches([query, ...recentSearches]))) {
+      setStorageWarning("Recent searches could not be saved in this browser.");
+    }
+    searchInputRef.current?.blur();
+    setSearchFocused(false);
+  };
+
+  const removeRecentSearch = (query: string) => {
+    persistRecentSearches(recentSearches.filter((item) => item !== query));
+  };
+
   const openSection = (nextSection: Section) => {
     if (nextSection !== section && speechSessionRef.current) stopSpeech();
     if (nextSection === "profile" && !user) {
@@ -1900,25 +2065,49 @@ export default function TechTubeApp() {
               <span className="brand-subtitle">TECH · NEWS · VIDEO</span>
             </span>
           </button>
-          <label className="youtube-search">
-            <Search size={18} />
-            <input
-              ref={searchInputRef}
-              type="search"
-              value={search}
-              onChange={(event) => {
-                setSearch(event.target.value);
-                setVisibleCount(18);
-              }}
-              placeholder="Search TechTube"
-              aria-label="Search TechTube"
-            />
-            {search && (
-              <button type="button" onClick={() => setSearch("")} aria-label="Clear search">
-                <X size={16} />
-              </button>
+          <div className="youtube-search-wrap">
+            <label className="youtube-search">
+              <Search size={18} />
+              <input
+                ref={searchInputRef}
+                type="search"
+                value={search}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") submitSearch();
+                  if (event.key === "Escape") setSearchFocused(false);
+                }}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  setVisibleCount(18);
+                }}
+                placeholder="Search TechTube"
+                aria-label="Search TechTube"
+              />
+              {search && (
+                <button type="button" onClick={() => setSearch("")} aria-label="Clear search">
+                  <X size={16} />
+                </button>
+              )}
+            </label>
+            {searchFocused && !search.trim() && recentSearches.length > 0 && (
+              <div className="recent-search-popover">
+                <div className="recent-search-heading">
+                  <strong>Recent searches</strong>
+                  <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => persistRecentSearches([])}>Clear all</button>
+                </div>
+                {recentSearches.map((query) => (
+                  <div className="recent-search-row" key={query}>
+                    <button type="button" className="recent-search-query" onMouseDown={(event) => event.preventDefault()} onClick={() => { setSearch(query); setSearchFocused(false); }}>
+                      <Search size={14} /> {query}
+                    </button>
+                    <button type="button" className="recent-search-remove" aria-label={`Remove recent search ${query}`} onMouseDown={(event) => event.preventDefault()} onClick={() => removeRecentSearch(query)}>×</button>
+                  </div>
+                ))}
+              </div>
             )}
-          </label>
+          </div>
           <div className="header-tools">
             <button className="header-icon-button" onClick={() => void loadNews(true)} disabled={refreshing} aria-label="Refresh feeds" title="Refresh feeds">
               <RefreshCw size={18} className={refreshing ? "spin" : ""} />
@@ -2044,14 +2233,6 @@ export default function TechTubeApp() {
             <>
               {!isSavedView && (
                 <>
-                  <div className="feed-mode-toggle" role="group" aria-label="Feed order">
-                    <button className={feedMode === "for-you" ? "feed-mode-active" : ""} onClick={() => setFeedMode("for-you")} aria-pressed={feedMode === "for-you"}>
-                      <Sparkles size={15} /> For You
-                    </button>
-                    <button className={feedMode === "latest" ? "feed-mode-active" : ""} onClick={() => setFeedMode("latest")} aria-pressed={feedMode === "latest"}>
-                      <Activity size={15} /> Latest
-                    </button>
-                  </div>
                   <section className="trending-section" aria-labelledby="trending-title">
                     <div className="section-heading">
                       <div>
@@ -2072,7 +2253,7 @@ export default function TechTubeApp() {
                             rel="noopener noreferrer"
                             key={article.id}
                             role="listitem"
-                            onClick={recordArticleRead}
+                            onClick={() => recordArticleRead(article.id)}
                             initial={reduceMotion ? false : { opacity: 0, x: 16 }}
                             animate={{ opacity: 1, x: 0 }}
                             transition={{ delay: index * 0.045 }}
@@ -2132,6 +2313,7 @@ export default function TechTubeApp() {
                             onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")}
                             onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")}
                             onShare={() => void shareVideo(video)}
+                            onNotInterested={() => markNotInterested(video)}
                           />
                         ))}
                       </div>
@@ -2248,6 +2430,7 @@ export default function TechTubeApp() {
                           onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")}
                           onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")}
                           onShare={() => void shareVideo(video)}
+                          onNotInterested={() => markNotInterested(video)}
                         />
                       ))}
                     </div>
@@ -2274,6 +2457,7 @@ export default function TechTubeApp() {
                           onSave={() => toggleBookmark(article)}
                           onLike={() => toggleArticleLike(article)}
                           onRead={() => openArticle(article)}
+                          onNotInterested={() => markNotInterested(article)}
                           onExplain={() => openExplanation(article)}
                           onListen={() => {
                             if (speakingId === article.id) toggleSpeechPlayback();
@@ -2393,6 +2577,7 @@ export default function TechTubeApp() {
                     <button onClick={() => toggleVideoCollection(selectedVideo, savedVideos, persistSavedVideos, "bookmarks")}><Bookmark size={18} /> Save</button>
                     <button onClick={() => explainVideo(selectedVideo)}><Sparkles size={18} /> AI Explain</button>
                     <button onClick={() => speakText(`${selectedVideo.title}. ${selectedVideo.summary}`, `video:${selectedVideo.id}`)}><Headphones size={18} /> Listen</button>
+                    <button onClick={() => markNotInterested(selectedVideo)}><ThumbsDown size={18} /> Not interested</button>
                   </div>
                   <details className="watch-description" open>
                     <summary>Description</summary>
@@ -2404,12 +2589,7 @@ export default function TechTubeApp() {
               </div>
               <aside className="watch-up-next">
                 <h2>Up Next</h2>
-                {videos.filter((item) => item.id !== selectedVideo.id).slice(0, 8).map((item) => (
-                  <button key={item.id} className="up-next-item" onClick={() => openVideo(item)}>
-                    <span className="up-next-thumb"><Image src={item.thumbnail} alt="" fill unoptimized sizes="160px" /><CirclePlay size={22} /></span>
-                    <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}</small></span>
-                  </button>
-                ))}
+                {upNextItems.map(renderUpNext)}
               </aside>
             </section>
           ) : section === "read" && selectedArticle ? (
@@ -2430,6 +2610,7 @@ export default function TechTubeApp() {
                     <button onClick={() => toggleBookmark(selectedArticle)}><Bookmark size={18} /> Save</button>
                     <button onClick={() => openExplanation(selectedArticle)}><Sparkles size={18} /> AI Explain</button>
                     <button onClick={() => speakText(`${selectedArticle.title}. ${selectedArticle.summary}`, selectedArticle.id)}><Headphones size={18} /> Listen</button>
+                    <button onClick={() => markNotInterested(selectedArticle)}><ThumbsDown size={18} /> Not interested</button>
                   </div>
                   <details className="watch-description" open>
                     <summary>Description</summary>
@@ -2441,12 +2622,7 @@ export default function TechTubeApp() {
               </div>
               <aside className="watch-up-next">
                 <h2>Up Next</h2>
-                {articles.filter((item) => item.id !== selectedArticle.id).slice(0, 8).map((item) => (
-                  <button key={item.id} className="up-next-item" onClick={() => openArticle(item)}>
-                    <span className="up-next-thumb"><CategoryGlyph category={item.category} /></span>
-                    <span><strong>{item.title}</strong><small>{item.source} · {relativeTime(item.publishedAt)}</small></span>
-                  </button>
-                ))}
+                {upNextItems.map(renderUpNext)}
               </aside>
             </section>
           ) : section === "sources" ? (
@@ -2467,12 +2643,13 @@ export default function TechTubeApp() {
                 <div className="story-section-heading"><div><span className="eyebrow">YOUR SOURCES</span><h2>Followed feed</h2></div><span className="story-count">{followedSources.length} followed</span></div>
                 {(() => {
                   const followedArticles = followedSources.length
-                    ? articles.filter((article) => followedSources.includes(article.source))
-                    : articles.slice(0, 18);
+                    ? articles.filter((article) => followedSources.includes(article.source) && !dismissedItems.includes(article.id))
+                    : articles.filter((article) => !dismissedItems.includes(article.id)).slice(0, 18);
                   return followedArticles.length ? (
                     <div className="news-grid">{followedArticles.slice(0, 18).map((article) => (
                       <ArticleCard key={article.id} article={article} saved={savedIds.has(article.id)} liked={likedArticleSet.has(article.id)} counts={getCounts(article.id)} speaking={speakingId === article.id} feedback={shareFeedback === article.id} reducedMotion={Boolean(reduceMotion)}
                         onSave={() => toggleBookmark(article)} onLike={() => toggleArticleLike(article)} onRead={() => openArticle(article)}
+                        onNotInterested={() => markNotInterested(article)}
                         onExplain={() => openExplanation(article)} onListen={() => speakText(`${article.title}. ${article.summary}`, article.id)}
                         onShare={() => void shareArticle(article)} />
                     ))}</div>
@@ -2488,7 +2665,7 @@ export default function TechTubeApp() {
                 <button className="button-secondary" onClick={() => openSection("settings")}><Settings size={16} /> Settings</button>
               </div>
               <div className="library-stats"><article><strong>{bookmarks.length + savedVideos.length}</strong><span>Saved</span></article><article><strong>{likedArticles.length + likedVideos.length}</strong><span>Liked</span></article><article><strong>{readingStreak}</strong><span>Day streak</span></article></div>
-              <section className="library-section"><div className="story-section-heading"><div><span className="eyebrow">WATCH & READ</span><h2>History</h2></div></div><div className="history-carousel">{videoActivity.length ? videoActivity.map((video) => <VideoCard key={video.id} video={video} onPlay={() => openVideo(video)} counts={getCounts(video.id)} liked={likedVideoSet.has(video.id)} saved={savedVideoSet.has(video.id)} onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")} onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")} onShare={() => void shareVideo(video)} />) : <div className="quiet-empty">Your watched videos will appear here.</div>}</div></section>
+              <section className="library-section"><div className="story-section-heading"><div><span className="eyebrow">WATCH & READ</span><h2>History</h2></div></div><div className="history-carousel">{videoActivity.length ? videoActivity.map((video) => <VideoCard key={video.id} video={video} onPlay={() => openVideo(video)} counts={getCounts(video.id)} liked={likedVideoSet.has(video.id)} saved={savedVideoSet.has(video.id)} onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")} onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")} onShare={() => void shareVideo(video)} onNotInterested={() => markNotInterested(video)} />) : <div className="quiet-empty">Your watched videos will appear here.</div>}</div></section>
               <section className="library-section"><div className="story-section-heading"><div><span className="eyebrow">SAVED FOR LATER</span><h2>Watch & Read Later</h2></div></div><div className="saved-library-grid">{bookmarks.slice(0, 12).length ? bookmarks.slice(0, 12).map((article) => <button className="library-list-item" key={article.id} onClick={() => openArticle(article)}><span>{article.source}</span><strong>{article.title}</strong></button>) : <div className="quiet-empty">Saved stories and videos will appear here.</div>}</div></section>
               <div className="library-links"><button onClick={() => openSection("settings")}><Settings size={18} /> Settings</button><button onClick={() => openSection("settings")}><Activity size={18} /> System Status</button><button onClick={() => void handlePilotFeedback()}><Share2 size={18} /> 10-Day Test Feedback</button></div>
             </section>
@@ -2680,7 +2857,15 @@ export default function TechTubeApp() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
           >
-            {toastMessage}
+            <span>{toastMessage}</span>
+            {toastAction && (
+              <button className="toast-action" onClick={() => {
+                const action = toastAction;
+                setToastAction(null);
+                setToastMessage(null);
+                action.run();
+              }}>{toastAction.label}</button>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
