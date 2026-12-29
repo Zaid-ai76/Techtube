@@ -123,7 +123,57 @@ export type FeedRankingOptions = {
   shuffleSeed?: number;
   behaviorProfile?: BehaviorProfile;
   now?: number;
+  tasteEmbedding?: readonly number[];
+  storyEmbeddings?: Readonly<Record<string, readonly number[]>>;
+  semanticWeight?: number;
 };
+
+export function cosineSimilarity(
+  left: readonly number[] | undefined,
+  right: readonly number[] | undefined,
+): number {
+  if (!left || !right || left.length === 0 || left.length !== right.length) return 0;
+  let dot = 0;
+  let leftNorm = 0;
+  let rightNorm = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    const leftValue = left[index];
+    const rightValue = right[index];
+    if (!Number.isFinite(leftValue) || !Number.isFinite(rightValue)) return 0;
+    dot += leftValue * rightValue;
+    leftNorm += leftValue * leftValue;
+    rightNorm += rightValue * rightValue;
+  }
+  if (leftNorm === 0 || rightNorm === 0) return 0;
+  return dot / Math.sqrt(leftNorm * rightNorm);
+}
+
+export function deriveTasteEmbedding(
+  events: BehaviorEvent[],
+  storyEmbeddings: Readonly<Record<string, readonly number[]>>,
+  now = Date.now(),
+): number[] | null {
+  const firstVector = events
+    .map((event) => storyEmbeddings[event.contentId])
+    .find((vector) => vector && vector.length > 0 && vector.every(Number.isFinite));
+  if (!firstVector) return null;
+
+  const aggregate = Array.from({ length: firstVector.length }, () => 0);
+  let totalWeight = 0;
+  events.forEach((event) => {
+    const vector = storyEmbeddings[event.contentId];
+    if (!vector || vector.length !== aggregate.length || !vector.every(Number.isFinite)) return;
+    const age = Math.max(0, now - event.occurredAt);
+    const decay = Math.pow(0.5, age / BEHAVIOR_HALF_LIFE_MS);
+    const weight = BEHAVIOR_EVENT_WEIGHTS[event.type] * decay;
+    vector.forEach((value, index) => {
+      aggregate[index] += value * weight;
+    });
+    totalWeight += Math.abs(weight);
+  });
+  if (totalWeight === 0) return null;
+  return aggregate.map((value) => value / totalWeight);
+}
 
 function seededOrder(id: string, seed: number): number {
   let hash = (2166136261 ^ seed) >>> 0;
@@ -159,6 +209,16 @@ export function rankByTopicAffinity<T extends { id: string; title: string; summa
   options: FeedRankingOptions = {},
 ): T[] {
   const now = options.now ?? Date.now();
+  const semanticScores = new Map<string, number>();
+  if (options.tasteEmbedding && options.storyEmbeddings) {
+    const weight = options.semanticWeight ?? 3;
+    items.forEach((item) => {
+      semanticScores.set(
+        item.id,
+        cosineSimilarity(options.tasteEmbedding, options.storyEmbeddings?.[item.id]) * weight,
+      );
+    });
+  }
   return [...items].sort((left, right) => {
     const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
     const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
@@ -183,7 +243,8 @@ export function rankByTopicAffinity<T extends { id: string; title: string; summa
         const age = Math.max(0, now - (Number.isFinite(time) ? time : 0));
         return Math.exp(-age / (3 * 24 * 60 * 60 * 1000)) * 2;
       };
-      const score = (item: T) => affinity(item) + freshness(item) - sourceScore(item);
+      const score = (item: T) =>
+        affinity(item) + freshness(item) - sourceScore(item) + (semanticScores.get(item.id) ?? 0);
       const scoreDifference = score(right) - score(left);
       if (scoreDifference) return scoreDifference;
     }

@@ -1,10 +1,12 @@
 import Parser from "rss-parser";
 import type {
   Article,
+  FeedHealth,
   FreshnessTier,
   NewsCategory,
   NewsPayload,
   NewsTopic,
+  StoryClusterSource,
   StoryPlatform,
   VideoStory,
 } from "@/lib/types";
@@ -27,6 +29,15 @@ type RawItem = {
   enclosure?: unknown;
   [key: string]: unknown;
 };
+
+type FeedTiming = Pick<FeedHealth, "latencyMs" | "lastSyncedAt">;
+
+function feedTiming(startedAt: number): FeedTiming {
+  return {
+    latencyMs: Math.max(0, Date.now() - startedAt),
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
 
 const parser = new Parser<RawItem>({
   timeout: 10_000,
@@ -193,42 +204,71 @@ function feedFreshness(forceRefresh: boolean, beta = false): FreshnessTier {
   return forceRefresh ? "live" : "cached";
 }
 
+const TITLE_STOP_WORDS = new Set([
+  "a", "an", "and", "announced", "announces", "for", "from", "in", "launch",
+  "launches", "of", "on", "the", "to", "update", "with",
+]);
+
+function normalizedTitle(title: string): string {
+  return title.toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+}
+
 function headlineTokens(title: string): Set<string> {
-  const ignored = new Set(["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"]);
   return new Set(
-    title.toLowerCase().replace(/[^a-z0-9]+/g, " ")
+    normalizedTitle(title)
       .split(/\s+/)
-      .filter((token) => token.length > 1 && !ignored.has(token)),
+      .filter((token) => token.length > 1 && !TITLE_STOP_WORDS.has(token)),
   );
 }
 
-function similarHeadline(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
-  const smaller = left.size <= right.size ? left : right;
-  const larger = smaller === left ? right : left;
-  if (smaller.size < 4 || larger.size - smaller.size > 1) return false;
-  let shared = 0;
-  smaller.forEach((token) => {
-    if (larger.has(token)) shared += 1;
+function headlineEntities(title: string): Set<string> {
+  const candidates = title.match(/\b(?:[A-Z]{2,}[A-Za-z0-9.+-]*|[A-Z][a-z]+[A-Za-z0-9.+-]*)\b/g) ?? [];
+  return new Set(candidates.flatMap((candidate) => [...headlineTokens(candidate)]));
+}
+
+type ClusterCandidate = {
+  id: string;
+  title: string;
+  link: string;
+  source: string;
+  platform: StoryPlatform;
+  publishedAt: string | null;
+  videoId?: string;
+};
+
+function similarStory(left: ClusterCandidate, right: ClusterCandidate): boolean {
+  if (normalizedUrl(left.link) === normalizedUrl(right.link)) return true;
+  const leftTokens = headlineTokens(left.title);
+  const rightTokens = headlineTokens(right.title);
+  const smallerSize = Math.min(leftTokens.size, rightTokens.size);
+  if (smallerSize < 4) return false;
+  let sharedTokens = 0;
+  leftTokens.forEach((token) => {
+    if (rightTokens.has(token)) sharedTokens += 1;
   });
-  return shared / smaller.size >= 0.85;
+  const tokenCoverage = sharedTokens / smallerSize;
+  const tokenJaccard = sharedTokens / (leftTokens.size + rightTokens.size - sharedTokens);
+  if (tokenCoverage >= 0.8 && tokenJaccard >= 0.58) return true;
+
+  const leftEntities = headlineEntities(left.title);
+  const rightEntities = headlineEntities(right.title);
+  if (!leftEntities.size || !rightEntities.size) return false;
+  let sharedEntities = 0;
+  leftEntities.forEach((entity) => {
+    if (rightEntities.has(entity)) sharedEntities += 1;
+  });
+  const entityCoverage = sharedEntities / Math.min(leftEntities.size, rightEntities.size);
+  return entityCoverage >= 0.5 && tokenCoverage >= 0.58 && tokenJaccard >= 0.42;
 }
 
 function dedupeItems<T extends { source: string; link: string; title: string }>(
   items: T[],
 ): T[] {
-  const seenUrls = new Set<string>();
-  const seenHeadlines: Array<{ source: string; tokens: Set<string> }> = [];
+  const seenSourceUrls = new Set<string>();
   return items.filter((item) => {
-    const url = normalizedUrl(item.link);
-    if (seenUrls.has(url)) return false;
-    const tokens = headlineTokens(item.title);
-    if (seenHeadlines.some((seen) =>
-      seen.source !== item.source && similarHeadline(tokens, seen.tokens),
-    )) {
-      return false;
-    }
-    seenUrls.add(url);
-    seenHeadlines.push({ source: item.source, tokens });
+    const sourceUrl = `${item.source}\n${normalizedUrl(item.link)}`;
+    if (seenSourceUrls.has(sourceUrl)) return false;
+    seenSourceUrls.add(sourceUrl);
     return true;
   });
 }
@@ -251,7 +291,8 @@ async function fetchXml(url: string, forceRefresh: boolean): Promise<string> {
 async function fetchArticles(
   feed: (typeof ARTICLE_FEEDS)[number],
   forceRefresh: boolean,
-): Promise<{ source: string; articles: Article[]; error?: string }> {
+): Promise<{ source: string; articles: Article[]; error?: string } & FeedTiming> {
+  const startedAt = Date.now();
   try {
     const xml = await fetchXml(feed.url, forceRefresh);
     const parsed = await parser.parseString(xml);
@@ -285,10 +326,10 @@ async function fetchArticles(
         freshnessTier: feedFreshness(forceRefresh),
       }];
     });
-    return { source: feed.source, articles };
+    return { source: feed.source, articles, ...feedTiming(startedAt) };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown feed error";
-    return { source: feed.source, articles: [], error: `${feed.source}: ${message}` };
+    return { source: feed.source, articles: [], error: `${feed.source}: ${message}`, ...feedTiming(startedAt) };
   }
 }
 
@@ -316,7 +357,8 @@ function channelImageUrl(xml: string, baseUrl: string): string | null {
 async function fetchVideos(
   feed: (typeof VIDEO_FEEDS)[number],
   forceRefresh: boolean,
-): Promise<{ source: string; videos: VideoStory[]; error?: string }> {
+): Promise<{ source: string; videos: VideoStory[]; error?: string } & FeedTiming> {
+  const startedAt = Date.now();
   try {
     let xml: string;
     let usedRssHub = false;
@@ -348,7 +390,7 @@ async function fetchVideos(
         `https://www.youtube.com/watch?v=${videoId}`;
       const summary = rssPreview(item.contentSnippet);
       return [{
-        id: videoId,
+        id: stableId(feed.source, link),
         videoId,
         title,
         link,
@@ -362,10 +404,10 @@ async function fetchVideos(
         freshnessTier: feedFreshness(forceRefresh, usedRssHub),
       }];
     });
-    return { source: feed.source, videos };
+    return { source: feed.source, videos, ...feedTiming(startedAt) };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown feed error";
-    return { source: feed.source, videos: [], error: `${feed.source} videos: ${message}` };
+    return { source: feed.source, videos: [], error: `${feed.source} videos: ${message}`, ...feedTiming(startedAt) };
   }
 }
 
@@ -373,12 +415,13 @@ type RssHubSocialResult = {
   source: string;
   articles: Article[];
   error?: string;
-};
+} & FeedTiming;
 
 async function fetchRssHubSocial(forceRefresh: boolean): Promise<RssHubSocialResult | null> {
   const configured = Boolean(process.env.RSSHUB_BASE_URL?.trim());
   if (!configured) return null;
   const source = "RSSHub Social · #technology";
+  const startedAt = Date.now();
   try {
     const url = `${validRssHubBaseUrl()}/mastodon/hashtag/technology`;
     const xml = await fetchXml(url, forceRefresh);
@@ -403,10 +446,10 @@ async function fetchRssHubSocial(forceRefresh: boolean): Promise<RssHubSocialRes
         freshnessTier: feedFreshness(forceRefresh, true),
       }];
     });
-    return { source, articles };
+    return { source, articles, ...feedTiming(startedAt) };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown RSSHub error";
-    return { source, articles: [], error: `${source}: ${message}` };
+    return { source, articles: [], error: `${source}: ${message}`, ...feedTiming(startedAt) };
   }
 }
 
@@ -428,12 +471,13 @@ type YouTubeApiResult = {
   source: string;
   videos: VideoStory[];
   error?: string;
-};
+} & FeedTiming;
 
 async function fetchYouTubeTrending(forceRefresh: boolean): Promise<YouTubeApiResult | null> {
   const apiKey = process.env.YOUTUBE_API_KEY?.trim();
   if (!apiKey) return null;
   const source = "YouTube Trending";
+  const startedAt = Date.now();
   try {
     const url = new URL("https://www.googleapis.com/youtube/v3/videos");
     url.search = new URLSearchParams({
@@ -461,12 +505,14 @@ async function fetchYouTubeTrending(forceRefresh: boolean): Promise<YouTubeApiRe
       const parsedDate = item.snippet?.publishedAt
         ? Date.parse(item.snippet.publishedAt)
         : NaN;
+      const sourceName = item.snippet?.channelTitle?.trim() || source;
+      const link = `https://www.youtube.com/watch?v=${videoId}`;
       return [{
-        id: videoId,
+        id: stableId(sourceName, link),
         videoId,
         title,
-        link: `https://www.youtube.com/watch?v=${videoId}`,
-        source: item.snippet?.channelTitle?.trim() || source,
+        link,
+        source: sourceName,
         channelAvatar: null,
         summary: description,
         thumbnail,
@@ -476,10 +522,10 @@ async function fetchYouTubeTrending(forceRefresh: boolean): Promise<YouTubeApiRe
         freshnessTier: feedFreshness(forceRefresh),
       }];
     });
-    return { source, videos };
+    return { source, videos, ...feedTiming(startedAt) };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown YouTube API error";
-    return { source, videos: [], error: `${source}: ${message}` };
+    return { source, videos: [], error: `${source}: ${message}`, ...feedTiming(startedAt) };
   }
 }
 
@@ -492,38 +538,94 @@ function storyHash(value: string): string {
 }
 
 function attachStoryClusters(articles: Article[], videos: VideoStory[]) {
-  const stories = [
-    ...articles.map((item) => ({ key: `article:${item.id}`, title: item.title })),
-    ...videos.map((item) => ({ key: `video:${item.id}`, title: item.title })),
+  const candidates: ClusterCandidate[] = [
+    ...articles.map((item) => ({
+      id: item.id,
+      title: item.title,
+      link: item.link,
+      source: item.source,
+      platform: item.platform ?? "web",
+      publishedAt: item.publishedAt,
+    })),
+    ...videos.map((item) => ({
+      id: item.id,
+      title: item.title,
+      link: item.link,
+      source: item.source,
+      platform: "youtube" as const,
+      publishedAt: item.publishedAt,
+      videoId: item.videoId,
+    })),
   ];
-  const groups: Array<{ clusterId: string; tokens: Set<string>; keys: string[] }> = [];
-  stories.forEach((story) => {
-    const tokens = headlineTokens(story.title);
-    const group = groups.find((candidate) => similarHeadline(tokens, candidate.tokens));
-    if (group) group.keys.push(story.key);
-    else groups.push({
-      clusterId: `story-${storyHash([...tokens].sort().join(" "))}`,
-      tokens,
-      keys: [story.key],
+  const groups: ClusterCandidate[][] = [];
+  candidates.forEach((candidate) => {
+    const matchingGroups = groups
+      .map((group, index) => ({ group, index }))
+      .filter(({ group }) => group.some((member) => similarStory(member, candidate)));
+    if (!matchingGroups.length) {
+      groups.push([candidate]);
+      return;
+    }
+    const primary = matchingGroups[0];
+    primary.group.push(candidate);
+    matchingGroups.slice(1).reverse().forEach(({ group, index }) => {
+      primary.group.push(...group);
+      groups.splice(index, 1);
     });
   });
-  const clusterIds = new Map(
-    groups
-      .filter((group) => group.keys.length > 1)
-      .flatMap((group) => group.keys.map((key) => [key, group.clusterId] as const)),
-  );
+
+  const clusters = new Map<string, {
+    clusterId: string;
+    clusterPrimaryId: string;
+    clusterCount: number;
+    clusterSources: StoryClusterSource[];
+  }>();
+  groups.forEach((group) => {
+    const sources = new Map<string, ClusterCandidate>();
+    group.forEach((candidate) => {
+      const sourceKey = `${candidate.platform}:${candidate.source}`;
+      const current = sources.get(sourceKey);
+      const currentTime = current?.publishedAt ? Date.parse(current.publishedAt) : 0;
+      const candidateTime = candidate.publishedAt ? Date.parse(candidate.publishedAt) : 0;
+      if (!current || candidateTime > currentTime) sources.set(sourceKey, candidate);
+    });
+    if (sources.size < 2) return;
+    const canonicalTitle = group
+      .map((candidate) => normalizedTitle(candidate.title))
+      .sort((left, right) => left.localeCompare(right))[0];
+    const newest = [...group].sort((left, right) => {
+      const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
+      const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
+      return rightTime - leftTime;
+    })[0];
+    const cluster = {
+      clusterId: `story-${storyHash(canonicalTitle)}`,
+      clusterPrimaryId: newest.id,
+      clusterCount: sources.size,
+      clusterSources: [...sources.values()]
+        .sort((left, right) => {
+          const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
+          const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
+          return rightTime - leftTime;
+        })
+        .map(({ source, platform, title, link, publishedAt }) => ({
+          source,
+          platform,
+          title,
+          link,
+          publishedAt,
+        })),
+    };
+    group.forEach((candidate) => clusters.set(candidate.id, cluster));
+  });
   return {
     articles: articles.map((item) => ({
       ...item,
-      ...(clusterIds.has(`article:${item.id}`)
-        ? { clusterId: clusterIds.get(`article:${item.id}`) }
-        : {}),
+      ...(clusters.has(item.id) ? clusters.get(item.id) : {}),
     })),
     videos: videos.map((item) => ({
       ...item,
-      ...(clusterIds.has(`video:${item.id}`)
-        ? { clusterId: clusterIds.get(`video:${item.id}`) }
-        : {}),
+      ...(clusters.has(item.id) ? clusters.get(item.id) : {}),
     })),
   };
 }
@@ -534,17 +636,18 @@ export async function getNews(forceRefresh = false): Promise<NewsPayload> {
     Promise.allSettled(VIDEO_FEEDS.map((feed) => fetchVideos(feed, forceRefresh))),
     Promise.allSettled([fetchRssHubSocial(forceRefresh), fetchYouTubeTrending(forceRefresh)]),
   ]);
+  const fallbackTime = new Date().toISOString();
   const articleResults = settledArticles.map((result, index) => {
     if (result.status === "fulfilled") return result.value;
     const source = ARTICLE_FEEDS[index].source;
     const message = result.reason instanceof Error ? result.reason.message : "Unknown feed error";
-    return { source, articles: [], error: `${source}: ${message}` };
+    return { source, articles: [], error: `${source}: ${message}`, latencyMs: 0, lastSyncedAt: fallbackTime };
   });
   const videoResults = settledVideos.map((result, index) => {
     if (result.status === "fulfilled") return result.value;
     const source = VIDEO_FEEDS[index].source;
     const message = result.reason instanceof Error ? result.reason.message : "Unknown feed error";
-    return { source, videos: [], error: `${source} videos: ${message}` };
+    return { source, videos: [], error: `${source} videos: ${message}`, latencyMs: 0, lastSyncedAt: fallbackTime };
   });
   const socialResult = optionalResults[0].status === "fulfilled"
     ? optionalResults[0].value
@@ -552,6 +655,8 @@ export async function getNews(forceRefresh = false): Promise<NewsPayload> {
       source: "RSSHub Social · #technology",
       articles: [],
       error: `RSSHub Social: ${optionalResults[0].reason instanceof Error ? optionalResults[0].reason.message : "Unknown error"}`,
+      latencyMs: 0,
+      lastSyncedAt: fallbackTime,
     };
   if (socialResult) articleResults.push(socialResult);
   const youtubeTrending = optionalResults[1].status === "fulfilled"
@@ -560,6 +665,8 @@ export async function getNews(forceRefresh = false): Promise<NewsPayload> {
       source: "YouTube Trending",
       videos: [],
       error: `YouTube Trending: ${optionalResults[1].reason instanceof Error ? optionalResults[1].reason.message : "Unknown error"}`,
+      latencyMs: 0,
+      lastSyncedAt: fallbackTime,
     };
   if (youtubeTrending) videoResults.push(youtubeTrending);
   const dedupedArticles = dedupeItems(articleResults
@@ -585,6 +692,24 @@ export async function getNews(forceRefresh = false): Promise<NewsPayload> {
     ...VIDEO_SOURCE_NAMES,
     ...(process.env.YOUTUBE_API_KEY?.trim() ? ["YouTube Trending"] : []),
   ];
+  const feedHealth: FeedHealth[] = [
+    ...articleResults.map((result) => ({
+      source: result.source,
+      kind: "news" as const,
+      status: result.error ? "error" as const : "online" as const,
+      lastSyncedAt: result.lastSyncedAt,
+      latencyMs: result.latencyMs,
+      ...(result.error ? { error: result.error } : {}),
+    })),
+    ...videoResults.map((result) => ({
+      source: result.source,
+      kind: "video" as const,
+      status: result.error ? "error" as const : "online" as const,
+      lastSyncedAt: result.lastSyncedAt,
+      latencyMs: result.latencyMs,
+      ...(result.error ? { error: result.error } : {}),
+    })),
+  ];
 
   return {
     articles,
@@ -599,6 +724,7 @@ export async function getNews(forceRefresh = false): Promise<NewsPayload> {
     videoSourceNames,
     newsFeedCount: newsSourceNames.length,
     videoFeedCount: videoSourceNames.length,
+    feedHealth,
     errors: [...articleResults, ...videoResults]
       .flatMap((result) => (result.error ? [result.error] : [])),
     updatedAt: new Date().toISOString(),

@@ -1,5 +1,4 @@
 "use client";
-/* eslint-disable react-hooks/refs */
 
 import Image from "next/image";
 import appPackage from "../package.json";
@@ -62,13 +61,16 @@ import {
 import type {
   Article,
   ExplanationLanguage,
+  FeedHealth,
   NewsPayload,
+  StoryClusterSource,
   VideoStory,
 } from "@/lib/types";
 import { ARTICLE_FEEDS, NEWS_SOURCE_NAMES, VIDEO_FEEDS, VIDEO_SOURCE_NAMES } from "@/lib/news-feeds";
 import {
   appendBehaviorEvent,
   deriveBehaviorProfile,
+  deriveTasteEmbedding,
   diversifyFeed,
   parseBehaviorEvents,
   rankTechShots,
@@ -94,6 +96,7 @@ type SortOrder = "newest" | "oldest";
 type EngagementMetric = "likes" | "shares" | "bookmarks";
 type EngagementCounts = Record<EngagementMetric, number>;
 type EngagementMap = Record<string, EngagementCounts>;
+type StoryEmbeddingMap = Record<string, number[]>;
 type FeedMode = "for-you" | "latest";
 type SpeechSession = {
   text: string;
@@ -105,6 +108,9 @@ type ToastAction = { label: string; run: () => void };
 type SourcePenalties = Record<string, number>;
 const EMPTY_ENGAGEMENTS: EngagementMap = {};
 const EMPTY_TOPIC_SCORES: TopicScores = {};
+const EMPTY_STORY_EMBEDDINGS: StoryEmbeddingMap = {};
+const EMBEDDING_DIMENSIONS = 768;
+const MAX_STORY_EMBEDDINGS = 40;
 const NEWS_CACHE_KEY = "techtube:news-cache:v1";
 const APP_VERSION = appPackage.version;
 
@@ -139,6 +145,7 @@ const STORAGE_KEYS = {
   readArticles: "techtube:read-articles:v1",
   behaviorEvents: "techtube:behavior-events:v1",
   reviewLinks: "techtube:review-links:v1",
+  storyEmbeddings: "techtube:story-embeddings:v1",
 };
 const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.bookmarks,
@@ -157,6 +164,7 @@ const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.readArticles,
   STORAGE_KEYS.behaviorEvents,
   STORAGE_KEYS.reviewLinks,
+  STORAGE_KEYS.storyEmbeddings,
 ] as const;
 const PROFILE_DATA_MIGRATION_KEY = "techtube:profile-data-migrated:v1";
 const EMPTY_ARTICLES: Article[] = [];
@@ -228,6 +236,66 @@ function isVideoStory(value: unknown): value is VideoStory {
     (record.channelAvatar === undefined || record.channelAvatar === null || typeof record.channelAvatar === "string");
 }
 
+function isStoryClusterSource(value: unknown): value is StoryClusterSource {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.source !== "string" ||
+    typeof record.title !== "string" ||
+    typeof record.link !== "string" ||
+    !(record.publishedAt === null || typeof record.publishedAt === "string") ||
+    !["web", "youtube", "social", "community"].includes(String(record.platform))
+  ) return false;
+  try {
+    const url = new URL(record.link);
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function parseFeedHealth(value: unknown): FeedHealth[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): FeedHealth[] => {
+    if (!entry || typeof entry !== "object") return [];
+    const record = entry as Record<string, unknown>;
+    if (
+      typeof record.source !== "string" ||
+      (record.kind !== "news" && record.kind !== "video") ||
+      (record.status !== "online" && record.status !== "error") ||
+      typeof record.lastSyncedAt !== "string" ||
+      typeof record.latencyMs !== "number" ||
+      !Number.isFinite(record.latencyMs)
+    ) return [];
+    return [{
+      source: record.source,
+      kind: record.kind,
+      status: record.status,
+      lastSyncedAt: record.lastSyncedAt,
+      latencyMs: Math.max(0, record.latencyMs),
+      ...(typeof record.error === "string" ? { error: record.error } : {}),
+    }];
+  });
+}
+
+function sanitizeClusterMetadata<T extends Article | VideoStory>(item: T): T {
+  return {
+    ...item,
+    ...(typeof item.clusterId === "string" && item.clusterId.length <= 256
+      ? { clusterId: item.clusterId }
+      : { clusterId: undefined }),
+    ...(typeof item.clusterPrimaryId === "string" && item.clusterPrimaryId.length <= 512
+      ? { clusterPrimaryId: item.clusterPrimaryId }
+      : { clusterPrimaryId: undefined }),
+    ...(Number.isInteger(item.clusterCount) && (item.clusterCount ?? 0) > 1
+      ? { clusterCount: Math.min(item.clusterCount ?? 0, 100) }
+      : { clusterCount: undefined }),
+    ...(Array.isArray(item.clusterSources)
+      ? { clusterSources: item.clusterSources.filter(isStoryClusterSource).slice(0, 100) }
+      : { clusterSources: undefined }),
+  };
+}
+
 function parseVideoStories(value: string): VideoStory[] {
   try {
     const stored: unknown = JSON.parse(value);
@@ -281,6 +349,22 @@ function dedupeRecentSearches(queries: string[]): string[] {
   }).slice(0, 5);
 }
 
+function primaryClusterItems<T extends { id: string; clusterId?: string; clusterPrimaryId?: string }>(
+  items: T[],
+): T[] {
+  const primaryByCluster = new Map<string, T>();
+  items.forEach((item) => {
+    if (!item.clusterId) return;
+    const current = primaryByCluster.get(item.clusterId);
+    if (!current || item.id === item.clusterPrimaryId) {
+      primaryByCluster.set(item.clusterId, item);
+    }
+  });
+  return items.filter((item) =>
+    !item.clusterId || primaryByCluster.get(item.clusterId)?.id === item.id,
+  );
+}
+
 function rankUpNext<T extends { id: string; title: string; summary: string; source: string; publishedAt: string | null }>(
   items: T[],
   activeText: string,
@@ -322,6 +406,25 @@ function parseTopicScores(value: string): TopicScores {
   }
 }
 
+function parseStoryEmbeddings(value: string): StoryEmbeddingMap {
+  try {
+    const stored: unknown = JSON.parse(value);
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+    return Object.fromEntries(
+      Object.entries(stored as Record<string, unknown>)
+        .filter((entry): entry is [string, number[]] =>
+          typeof entry[0] === "string" &&
+          Array.isArray(entry[1]) &&
+          entry[1].length === EMBEDDING_DIMENSIONS &&
+          entry[1].every((component) => typeof component === "number" && Number.isFinite(component)),
+        )
+        .slice(-MAX_STORY_EMBEDDINGS),
+    );
+  } catch {
+    return {};
+  }
+}
+
 function parseEngagements(value: string): EngagementMap {
   try {
     const stored: unknown = JSON.parse(value);
@@ -351,8 +454,8 @@ function readCachedNews(): NewsPayload | null {
     const record = stored as Record<string, unknown>;
     if (!Array.isArray(record.articles) || !Array.isArray(record.videos)) return null;
     return {
-      articles: record.articles.filter(isArticle),
-      videos: record.videos.filter(isVideoStory),
+      articles: record.articles.filter(isArticle).map(sanitizeClusterMetadata),
+      videos: record.videos.filter(isVideoStory).map(sanitizeClusterMetadata),
       activeSources: Array.isArray(record.activeSources)
         ? record.activeSources.filter((item): item is string => typeof item === "string")
         : [],
@@ -371,6 +474,7 @@ function readCachedNews(): NewsPayload | null {
       videoFeedCount: typeof record.videoFeedCount === "number"
         ? record.videoFeedCount
         : VIDEO_SOURCE_NAMES.length,
+      feedHealth: parseFeedHealth(record.feedHealth),
       errors: Array.isArray(record.errors)
         ? record.errors.filter((item): item is string => typeof item === "string")
         : [],
@@ -532,6 +636,94 @@ function ArticleArtwork({ article }: { article: Article }) {
   );
 }
 
+function ClusterSources({
+  count,
+  sources,
+  primarySource,
+  primaryLink,
+}: {
+  count?: number;
+  sources?: StoryClusterSource[];
+  primarySource: string;
+  primaryLink: string;
+}) {
+  const alternatives = (Array.isArray(sources) ? sources : [])
+    .filter(isStoryClusterSource)
+    .filter((source) => source.source !== primarySource || source.link !== primaryLink);
+  if (!count || count < 2 || !alternatives.length) return null;
+  return (
+    <details className="cluster-switcher">
+      <summary><span>{count} sources</span> Compare coverage</summary>
+      <div className="cluster-source-list">
+        {alternatives.map((source) => (
+          <a key={`${source.platform}:${source.source}:${source.link}`} href={source.link} target="_blank" rel="noopener noreferrer">
+            <span>{source.source}</span>
+            <small>{source.platform === "youtube" ? "YouTube" : "Publisher"}{source.publishedAt ? ` · ${relativeTime(source.publishedAt)}` : ""}</small>
+            <ArrowUpRight size={14} />
+          </a>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function KeyTakeaways({
+  item,
+  open,
+  explanation,
+  loading,
+  error,
+  onToggle,
+}: {
+  item: Article | VideoStory;
+  open: boolean;
+  explanation?: string;
+  loading: boolean;
+  error?: string;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="key-takeaways">
+      <button type="button" className="key-takeaways-toggle" aria-expanded={open} onClick={onToggle}>
+        <Sparkles size={14} /> Key Takeaways
+      </button>
+      {open && (
+        <div className="key-takeaways-content" aria-live="polite">
+          {loading ? <p>Preparing a short summary…</p> : null}
+          {error ? <p role="status">{error}</p> : null}
+          {explanation ? <p>{explanation}</p> : null}
+          {!loading && !error && !explanation ? (
+            <p>Summary unavailable right now. The publisher preview remains available below.</p>
+          ) : null}
+          {item.summary ? <small>Publisher preview: {truncate(item.summary, 150)}</small> : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FeedHealthList({ feeds }: { feeds: FeedHealth[] }) {
+  if (!feeds.length) return <p className="feed-health-empty">Feed diagnostics will appear after the first news scan.</p>;
+  return (
+    <div className="feed-health-list">
+      {feeds.map((feed) => (
+        <article className={`feed-health-row ${feed.status === "online" ? "feed-online" : "feed-error"}`} key={`${feed.kind}:${feed.source}`}>
+          <span className="feed-health-indicator" aria-hidden="true" />
+          <div className="feed-health-source">
+            <strong>{feed.source}</strong>
+            <span>{feed.kind === "video" ? "YouTube" : "RSS"} · {feed.status === "online" ? "Online" : "Error"}</span>
+            {feed.error && <small>{truncate(feed.error, 180)}</small>}
+          </div>
+          <div className="feed-health-metrics">
+            <strong>{feed.latencyMs} ms</strong>
+            <span>{relativeTime(feed.lastSyncedAt)}</span>
+          </div>
+        </article>
+      ))}
+    </div>
+  );
+}
+
 function ArticleCard({
   article,
   saved,
@@ -595,6 +787,12 @@ function ArticleCard({
         <a className="article-full-link" href={article.link} target="_blank" rel="noopener noreferrer" onClick={onRead}>
           Read Full Article on {article.source} <ArrowUpRight size={15} />
         </a>
+        <ClusterSources
+          count={article.clusterCount}
+          sources={article.clusterSources}
+          primarySource={article.source}
+          primaryLink={article.link}
+        />
         <div className="card-engagement" aria-label="Your local activity">
           <button className={liked ? "engagement-active" : ""} onClick={onLike} aria-pressed={liked} aria-label={liked ? "Unlike story" : "Like story"}>
             <Heart size={14} fill={liked ? "currentColor" : "none"} /> {counts.likes}
@@ -717,6 +915,12 @@ function VideoCard({
         <a className="video-youtube-link" href={video.link} target="_blank" rel="noopener noreferrer">
           Open on YouTube <ArrowUpRight size={14} />
         </a>
+        <ClusterSources
+          count={video.clusterCount}
+          sources={video.clusterSources}
+          primarySource={video.source}
+          primaryLink={video.link}
+        />
         <div className="card-engagement" aria-label="Your local activity">
           <button className={liked ? "engagement-active" : ""} onClick={onLike} aria-pressed={liked} aria-label={liked ? "Unlike video" : "Like video"}>
             <Heart size={14} fill={liked ? "currentColor" : "none"} /> {counts.likes}
@@ -772,6 +976,11 @@ function TechShotsFeed({
   onShare,
   onListen,
   onExplain,
+  takeawayOpenId,
+  takeawayExplanations,
+  takeawayLoadingIds,
+  takeawayErrors,
+  onToggleTakeaways,
   onWatch,
   onQuickSkip,
   onExit,
@@ -786,6 +995,11 @@ function TechShotsFeed({
   onShare: (video: VideoStory) => void;
   onListen: (video: VideoStory) => void;
   onExplain: (video: VideoStory) => void;
+  takeawayOpenId: string | null;
+  takeawayExplanations: Record<string, string>;
+  takeawayLoadingIds: Record<string, boolean>;
+  takeawayErrors: Record<string, string>;
+  onToggleTakeaways: (video: VideoStory) => void;
   onWatch: (video: VideoStory) => void;
   onQuickSkip: (video: VideoStory) => void;
   onExit: () => void;
@@ -958,6 +1172,20 @@ function TechShotsFeed({
               <a className="reel-youtube-link" href={video.link} target="_blank" rel="noopener noreferrer">
                 Open on YouTube ↗
               </a>
+              <ClusterSources
+                count={video.clusterCount}
+                sources={video.clusterSources}
+                primarySource={video.source}
+                primaryLink={video.link}
+              />
+              <KeyTakeaways
+                item={video}
+                open={takeawayOpenId === video.id}
+                explanation={takeawayExplanations[`takeaways:${video.id}`]}
+                loading={Boolean(takeawayLoadingIds[video.id])}
+                error={takeawayErrors[video.id]}
+                onToggle={() => onToggleTakeaways(video)}
+              />
             </div>
             {active && (
               <button
@@ -1224,6 +1452,7 @@ export default function TechTubeApp() {
   const [readDays, persistReadDays] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.readDays, profileId), [] as string[], parseStringArray, JSON.stringify);
   const [behaviorEvents, persistBehaviorEvents] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.behaviorEvents, profileId), [] as BehaviorEvent[], parseBehaviorEvents, JSON.stringify);
   const [reviewLinks, persistReviewLinks] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.reviewLinks, profileId), [] as string[], (value) => parseStringArray(value).slice(0, 20), JSON.stringify);
+  const [storyEmbeddings, persistStoryEmbeddings] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.storyEmbeddings, profileId), EMPTY_STORY_EMBEDDINGS, parseStoryEmbeddings, JSON.stringify);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [section, setSection] = useState<Section>("home");
   const [activeTab, setActiveTab] = useState<NewsTab>("All");
@@ -1247,6 +1476,9 @@ export default function TechTubeApp() {
   const [explanations, setExplanations] = useState<Record<string, string>>({});
   const [explainError, setExplainError] = useState<string | null>(null);
   const [explainLoading, setExplainLoading] = useState(false);
+  const [takeawayOpenId, setTakeawayOpenId] = useState<string | null>(null);
+  const [takeawayLoadingIds, setTakeawayLoadingIds] = useState<Record<string, boolean>>({});
+  const [takeawayErrors, setTakeawayErrors] = useState<Record<string, string>>({});
   const [speechRate, persistSpeechRate] = usePersistentValue(STORAGE_KEYS.speechRate, 0.98, parseSpeechRate);
   const [speechVoiceUri, persistSpeechVoiceUri] = usePersistentValue(STORAGE_KEYS.speechVoice, "", (value) => value);
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -1268,6 +1500,10 @@ export default function TechTubeApp() {
   const seenStorageKey = `techtube:seen:${profileId ?? "guest"}`;
   const behaviorEventsRef = useRef(behaviorEvents);
   behaviorEventsRef.current = behaviorEvents;
+  const storyEmbeddingsRef = useRef(storyEmbeddings);
+  storyEmbeddingsRef.current = storyEmbeddings;
+  const embeddingRequestsRef = useRef(new Set<string>());
+  const takeawayRequestsRef = useRef(new Set<string>());
 
   const showToast = useCallback((message: string, action?: ToastAction) => {
     setToastMessage(message);
@@ -1613,6 +1849,10 @@ export default function TechTubeApp() {
     () => deriveBehaviorProfile(behaviorEvents),
     [behaviorEvents],
   );
+  const tasteEmbedding = useMemo(
+    () => deriveTasteEmbedding(behaviorEvents, storyEmbeddings),
+    [behaviorEvents, storyEmbeddings],
+  );
   const effectiveInterests = useMemo(() => {
     const combined = { ...interests };
     Object.entries(behaviorProfile.topicScores).forEach(([topic, score]) => {
@@ -1632,7 +1872,9 @@ export default function TechTubeApp() {
   );
   const eligibleArticles = articles.filter((article) => !dismissedItems.includes(article.id));
   const eligibleFreshArticles = freshArticles.filter((article) => !dismissedItems.includes(article.id));
-  const topArticles = eligibleFreshArticles.length ? eligibleFreshArticles.slice(0, 8) : eligibleArticles.slice(0, 5);
+  const topArticles = primaryClusterItems(
+    eligibleFreshArticles.length ? eligibleFreshArticles : eligibleArticles,
+  ).slice(0, eligibleFreshArticles.length ? 8 : 5);
   const availableSources = useMemo(
     () => Array.from(new Set([
       ...(payload?.activeSources ?? []),
@@ -1642,6 +1884,8 @@ export default function TechTubeApp() {
     ])),
     [configuredNewsSources, configuredVideoSources, payload?.activeSources, payload?.activeVideoSources],
   );
+  const feedHealth = payload?.feedHealth ?? [];
+  const onlineFeedCount = feedHealth.filter((feed) => feed.status === "online").length;
 
   const visibleArticles = useMemo(() => {
     let list = section === "saved" ? [...bookmarks] : [...articles];
@@ -1668,9 +1912,11 @@ export default function TechTubeApp() {
       seenIds: seenIdSet,
       shuffleSeed: feedShuffleSeed,
       behaviorProfile,
+      tasteEmbedding: tasteEmbedding ?? undefined,
+      storyEmbeddings,
     });
     return diversifyFeed(ranked, seenIdSet, behaviorProfile.sourceTrust);
-  }, [activeTab, articles, behaviorProfile, bookmarks, dismissedItems, downgradedSources, effectiveInterests, feedMode, feedShuffleSeed, search, section, seenIdSet, sortOrder, sourceFilter]);
+  }, [activeTab, articles, behaviorProfile, bookmarks, dismissedItems, downgradedSources, effectiveInterests, feedMode, feedShuffleSeed, search, section, seenIdSet, sortOrder, sourceFilter, storyEmbeddings, tasteEmbedding]);
   const visibleVideos = useMemo(() => {
     const needle = search.trim().toLowerCase();
     const filtered = [...videos]
@@ -1681,9 +1927,23 @@ export default function TechTubeApp() {
       seenIds: seenIdSet,
       shuffleSeed: feedShuffleSeed,
       behaviorProfile,
+      tasteEmbedding: tasteEmbedding ?? undefined,
+      storyEmbeddings,
     });
     return diversifyFeed(ranked, seenIdSet, behaviorProfile.sourceTrust);
-  }, [behaviorProfile, dismissedItems, downgradedSources, effectiveInterests, feedMode, feedShuffleSeed, search, seenIdSet, sortOrder, sourceFilter, videos]);
+  }, [behaviorProfile, dismissedItems, downgradedSources, effectiveInterests, feedMode, feedShuffleSeed, search, seenIdSet, sortOrder, sourceFilter, storyEmbeddings, tasteEmbedding, videos]);
+  const homeArticles = useMemo(
+    () => section === "home" ? primaryClusterItems(visibleArticles) : visibleArticles,
+    [section, visibleArticles],
+  );
+  const homeVideos = useMemo(
+    () => section === "home" ? primaryClusterItems(visibleVideos) : visibleVideos,
+    [section, visibleVideos],
+  );
+  const creatorPicks = useMemo(() => {
+    const articleClusters = new Set(homeArticles.flatMap((article) => article.clusterId ? [article.clusterId] : []));
+    return homeVideos.filter((video) => !video.clusterId || !articleClusters.has(video.clusterId));
+  }, [homeArticles, homeVideos]);
   const completedUpNextIds = useMemo(
     () => new Set([...watchHistory.map((video) => video.id), ...readArticleIds]),
     [readArticleIds, watchHistory],
@@ -1691,14 +1951,14 @@ export default function TechTubeApp() {
   const activeQueueStory = selectedVideo ?? selectedArticle;
   const upNextItems = useMemo(() => {
     if (!activeQueueStory) return [];
-    return rankUpNext(
+    return primaryClusterItems(rankUpNext(
       [...videos, ...articles].filter((item) =>
         item.id !== activeQueueStory.id && !dismissedItems.includes(item.id),
       ),
       `${activeQueueStory.title} ${activeQueueStory.summary} ${"category" in activeQueueStory ? activeQueueStory.category : ""} ${"topic" in activeQueueStory ? activeQueueStory.topic ?? "" : ""}`,
       completedUpNextIds,
       followedSources,
-    ).slice(0, 8);
+    )).slice(0, 8);
   }, [activeQueueStory, articles, completedUpNextIds, dismissedItems, followedSources, videos]);
   const renderUpNext = (item: Article | VideoStory) => isVideoStory(item) ? (
     <button key={`video:${item.id}`} className="up-next-item" onClick={() => openVideo(item)}>
@@ -2169,6 +2429,87 @@ export default function TechTubeApp() {
     speakText(script, "morning-top-five", "Morning Top 5");
   };
 
+  const requestStoryEmbedding = async (item: Article | VideoStory) => {
+    if (storyEmbeddingsRef.current[item.id] || embeddingRequestsRef.current.has(item.id)) return;
+    embeddingRequestsRef.current.add(item.id);
+    try {
+      const currentTaste = deriveTasteEmbedding(behaviorEventsRef.current, storyEmbeddingsRef.current);
+      const response = await fetch("/api/recommendations/embedding", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(geminiKey.trim() ? { "x-gemini-api-key": geminiKey.trim() } : {}),
+        },
+        body: JSON.stringify({
+          contentId: item.id,
+          profileId: profileId ?? undefined,
+          source: item.source,
+          text: `${item.title}\n${truncate(item.summary, 150)}`,
+          ...(currentTaste ? { tasteEmbedding: currentTaste } : {}),
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!response.ok) return;
+      const data = await response.json() as { embedding?: unknown };
+      if (
+        !Array.isArray(data.embedding) ||
+        data.embedding.length !== EMBEDDING_DIMENSIONS ||
+        !data.embedding.every((value) => typeof value === "number" && Number.isFinite(value))
+      ) return;
+      const next = Object.fromEntries(
+        [...Object.entries(storyEmbeddingsRef.current).filter(([id]) => id !== item.id), [item.id, data.embedding]]
+          .slice(-MAX_STORY_EMBEDDINGS),
+      ) as StoryEmbeddingMap;
+      if (!persistStoryEmbeddings(next)) {
+        setStorageWarning("Semantic ranking data could not be saved in this browser.");
+        return;
+      }
+      storyEmbeddingsRef.current = next;
+    } catch {
+      // Semantic ranking is optional; the local topic-based ranking remains active.
+    } finally {
+      embeddingRequestsRef.current.delete(item.id);
+    }
+  };
+
+  const requestKeyTakeaways = async (item: Article | VideoStory) => {
+    const cacheKey = `takeaways:${item.id}`;
+    setTakeawayOpenId((current) => current === item.id ? null : item.id);
+    if (explanations[cacheKey] || takeawayRequestsRef.current.has(item.id)) return;
+    takeawayRequestsRef.current.add(item.id);
+    setTakeawayLoadingIds((current) => ({ ...current, [item.id]: true }));
+    setTakeawayErrors((current) => ({ ...current, [item.id]: "" }));
+    recordBehaviorEvent("ai_or_tts", item);
+    try {
+      const response = await fetch("/api/explain", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(geminiKey.trim() ? { "x-gemini-api-key": geminiKey.trim() } : {}),
+        },
+        body: JSON.stringify({
+          title: item.title,
+          summary: truncate(item.summary, 150),
+          language: explainLanguage,
+        }),
+      });
+      const data = await response.json() as { explanation?: string; error?: string };
+      if (!response.ok || !data.explanation) {
+        throw new Error(data.error || "Key Takeaways are temporarily unavailable.");
+      }
+      setExplanations((current) => ({ ...current, [cacheKey]: data.explanation! }));
+      void requestStoryEmbedding(item);
+    } catch (error) {
+      setTakeawayErrors((current) => ({
+        ...current,
+        [item.id]: error instanceof Error ? error.message : "Key Takeaways are temporarily unavailable.",
+      }));
+    } finally {
+      setTakeawayLoadingIds((current) => ({ ...current, [item.id]: false }));
+      takeawayRequestsRef.current.delete(item.id);
+    }
+  };
+
   const explainKey = (article: Article, language: ExplanationLanguage) =>
     `${article.id}:${language}`;
 
@@ -2210,6 +2551,7 @@ export default function TechTubeApp() {
 
   const openExplanation = (article: Article) => {
     recordBehaviorEvent("ai_or_tts", article);
+    void requestStoryEmbedding(article);
     setExplainTarget(article);
     void requestExplanation(article, explainLanguage);
   };
@@ -2710,7 +3052,7 @@ export default function TechTubeApp() {
                     </button>
                   </section>
 
-                  {!isSavedView && activeTab === "All" && videos.length > 0 && (
+                  {!isSavedView && activeTab === "All" && creatorPicks.length > 0 && (
                     <section className="home-video-shelf" aria-labelledby="creator-picks-title">
                       <div className="section-heading">
                         <div>
@@ -2720,7 +3062,7 @@ export default function TechTubeApp() {
                         <button className="text-link-button" onClick={() => setCategoryTab("Videos")}>See all videos <ArrowUpRight size={14} /></button>
                       </div>
                       <div className="video-grid">
-                        {visibleVideos.slice(0, 2).map((video) => (
+                        {creatorPicks.slice(0, 2).map((video) => (
                           <VideoCard
                             key={video.id}
                             video={video}
@@ -2748,7 +3090,7 @@ export default function TechTubeApp() {
                         <button className="text-link-button" onClick={() => openSection("tech-shots")}>Open feed <ArrowUpRight size={14} /></button>
                       </div>
                       <div className="tech-shots-shelf-rail">
-                        {visibleVideos.slice(0, 10).map((video) => (
+                        {homeVideos.slice(0, 10).map((video) => (
                           <button className="tech-shot-preview" key={video.id} onClick={() => openTechShot(video)} aria-label={`Open Tech Shot: ${video.title}`}>
                             <span className="tech-shot-preview-art"><Image src={video.thumbnail} alt="" fill unoptimized sizes="180px" /><span className="tech-shot-play"><CirclePlay size={22} /></span></span>
                             <strong>{truncate(video.title, 58)}</strong>
@@ -2826,7 +3168,7 @@ export default function TechTubeApp() {
                     <h2>{isSavedView ? "Saved stories" : activeTab === "All" ? "Fresh from the frontier" : activeTab}</h2>
                   </div>
                   <span className="story-count">
-                    {loading && !payload ? "Scanning feeds…" : activeTab === "Videos" ? `${visibleVideos.length} videos` : `${visibleArticles.length} ${visibleArticles.length === 1 ? "story" : "stories"}`}
+                    {loading && !payload ? "Scanning feeds…" : activeTab === "Videos" ? `${homeVideos.length} videos` : `${homeArticles.length} ${homeArticles.length === 1 ? "story" : "stories"}`}
                   </span>
                 </div>
 
@@ -2835,9 +3177,9 @@ export default function TechTubeApp() {
                     {Array.from({ length: 6 }, (_, index) => <ArticleSkeleton key={index} index={index} />)}
                   </div>
                 ) : activeTab === "Videos" ? (
-                  visibleVideos.length ? (
+                  homeVideos.length ? (
                     <div className="video-grid">
-                      {visibleVideos.map((video) => (
+                      {homeVideos.map((video) => (
                         <VideoCard
                           key={video.id}
                           video={video}
@@ -2859,10 +3201,10 @@ export default function TechTubeApp() {
                       <p>Try another search or check back after the next feed refresh.</p>
                     </div>
                   )
-                ) : visibleArticles.length ? (
+                ) : homeArticles.length ? (
                   <>
                     <div className="news-grid">
-                      {visibleArticles.slice(0, visibleCount).map((article) => (
+                      {homeArticles.slice(0, visibleCount).map((article) => (
                         <ArticleCard
                           key={article.id}
                           article={article}
@@ -2892,7 +3234,7 @@ export default function TechTubeApp() {
                         />
                       ))}
                     </div>
-                    {visibleCount < visibleArticles.length && (
+                    {visibleCount < homeArticles.length && (
                       <button className="load-more-button" onClick={() => setVisibleCount((count) => count + 18)}>
                         <Plus size={17} /> Show more stories
                       </button>
@@ -2950,7 +3292,7 @@ export default function TechTubeApp() {
             </>
           ) : section === "tech-shots" ? (
             <TechShotsFeed
-              videos={rankTechShots(visibleVideos, behaviorProfile.quickSkipByContent, feedShuffleSeed)}
+              videos={rankTechShots(primaryClusterItems(visibleVideos), behaviorProfile.quickSkipByContent, feedShuffleSeed)}
               initialVideoId={techShotsStartId}
               likedIds={likedVideoSet}
               savedIds={savedVideoSet}
@@ -2960,6 +3302,11 @@ export default function TechTubeApp() {
               onShare={(video) => void shareVideo(video)}
               onListen={(video) => speakText(`${video.title}. ${video.summary}`, `video:${video.id}`)}
               onExplain={explainVideo}
+              takeawayOpenId={takeawayOpenId}
+              takeawayExplanations={explanations}
+              takeawayLoadingIds={takeawayLoadingIds}
+              takeawayErrors={takeawayErrors}
+              onToggleTakeaways={(video) => void requestKeyTakeaways(video)}
               onWatch={recordTechShotView}
               onQuickSkip={recordTechShotQuickSkip}
               onExit={() => openSection("home")}
@@ -2998,12 +3345,21 @@ export default function TechTubeApp() {
                     <button onClick={() => speakText(`${selectedVideo.title}. ${selectedVideo.summary}`, `video:${selectedVideo.id}`)}><Headphones size={18} /> Listen</button>
                     <button onClick={() => markNotInterested(selectedVideo)}><ThumbsDown size={18} /> Not interested</button>
                   </div>
+                  <KeyTakeaways
+                    item={selectedVideo}
+                    open={takeawayOpenId === selectedVideo.id}
+                    explanation={explanations[`takeaways:${selectedVideo.id}`]}
+                    loading={Boolean(takeawayLoadingIds[selectedVideo.id])}
+                    error={takeawayErrors[selectedVideo.id]}
+                    onToggle={() => void requestKeyTakeaways(selectedVideo)}
+                  />
                   <details className="watch-description" open>
                     <summary>Description</summary>
                     <p>{truncate(selectedVideo.summary, 150)}</p>
                     <p className="ai-summary-label">Source snippet from the publisher RSS feed · AI Summary (Generated from RSS headline &amp; snippet)</p>
                     <a href={selectedVideo.link} target="_blank" rel="noopener noreferrer">Read Full Article on {selectedVideo.source} ↗</a>
                   </details>
+                  <ClusterSources count={selectedVideo.clusterCount} sources={selectedVideo.clusterSources} primarySource={selectedVideo.source} primaryLink={selectedVideo.link} />
                 </div>
               </div>
               <aside className="watch-up-next">
@@ -3031,12 +3387,21 @@ export default function TechTubeApp() {
                     <button onClick={() => speakText(`${selectedArticle.title}. ${selectedArticle.summary}`, selectedArticle.id)}><Headphones size={18} /> Listen</button>
                     <button onClick={() => markNotInterested(selectedArticle)}><ThumbsDown size={18} /> Not interested</button>
                   </div>
+                  <KeyTakeaways
+                    item={selectedArticle}
+                    open={takeawayOpenId === selectedArticle.id}
+                    explanation={explanations[`takeaways:${selectedArticle.id}`]}
+                    loading={Boolean(takeawayLoadingIds[selectedArticle.id])}
+                    error={takeawayErrors[selectedArticle.id]}
+                    onToggle={() => void requestKeyTakeaways(selectedArticle)}
+                  />
                   <details className="watch-description" open>
                     <summary>Description</summary>
                     <p>{truncate(selectedArticle.summary, 150)}</p>
                     <p className="ai-summary-label">AI Summary (Generated from RSS headline &amp; snippet)</p>
                     <a href={selectedArticle.link} target="_blank" rel="noopener noreferrer">Read Full Article on {selectedArticle.source} ↗</a>
                   </details>
+                  <ClusterSources count={selectedArticle.clusterCount} sources={selectedArticle.clusterSources} primarySource={selectedArticle.source} primaryLink={selectedArticle.link} />
                 </div>
               </div>
               <aside className="watch-up-next">
@@ -3047,8 +3412,15 @@ export default function TechTubeApp() {
           ) : section === "sources" ? (
             <section className="sources-view">
               <div className="special-heading-row"><div><span className="eyebrow">SUBSCRIBED SOURCES</span><h2>Sources</h2></div></div>
+              <section className="source-health-panel" aria-label="Feed health">
+                <div className="story-section-heading">
+                  <div><span className="eyebrow">LIVE DIAGNOSTICS</span><h2>Feed health</h2></div>
+                  <span className="story-count">{onlineFeedCount} / {feedHealth.length} online</span>
+                </div>
+                <FeedHealthList feeds={feedHealth} />
+              </section>
               <div className="source-avatar-rail">
-                {[...NEWS_SOURCE_NAMES, ...VIDEO_SOURCE_NAMES].map((source) => (
+                {[...configuredNewsSources, ...configuredVideoSources].map((source) => (
                   <article className="source-avatar-card" key={source}>
                     <span className={`source-circle ${sourceClass(source)}`}>{source.slice(0, 2).toUpperCase()}</span>
                     <strong>{source}</strong>
@@ -3302,6 +3674,11 @@ export default function TechTubeApp() {
                 <span><Radio size={15} /> {payload?.activeSources.length ?? 0} / {payload?.newsFeedCount ?? ARTICLE_FEEDS.length} news · {payload?.activeVideoSources.length ?? 0} / {payload?.videoFeedCount ?? VIDEO_FEEDS.length} video feeds online</span>
                 <button className="button-secondary" onClick={() => void loadNews(true)}><RefreshCw size={15} /> Refresh sources</button>
               </div>
+              <details className="system-feed-status">
+                <summary><Activity size={15} /> System Status · {onlineFeedCount} / {feedHealth.length} feeds online</summary>
+                <p>{payload?.updatedAt ? `Last feed scan ${relativeTime(payload.updatedAt)}.` : "Feed telemetry is available after the first scan."} Response time is measured per feed request.</p>
+                <FeedHealthList feeds={feedHealth} />
+              </details>
             </section>
           )}
           </main>

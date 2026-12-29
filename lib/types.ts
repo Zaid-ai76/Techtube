@@ -16,6 +16,14 @@ export type NewsTopic =
 export type StoryPlatform = "web" | "youtube" | "social" | "community";
 export type FreshnessTier = "live" | "cached" | "beta";
 
+export type StoryClusterSource = {
+  source: string;
+  platform: StoryPlatform;
+  title: string;
+  link: string;
+  publishedAt: string | null;
+};
+
 export type Article = {
   id: string;
   title: string;
@@ -29,6 +37,9 @@ export type Article = {
   platform?: StoryPlatform;
   freshnessTier?: FreshnessTier;
   clusterId?: string;
+  clusterPrimaryId?: string;
+  clusterCount?: number;
+  clusterSources?: StoryClusterSource[];
 };
 
 export type VideoStory = {
@@ -45,6 +56,18 @@ export type VideoStory = {
   platform?: StoryPlatform;
   freshnessTier?: FreshnessTier;
   clusterId?: string;
+  clusterPrimaryId?: string;
+  clusterCount?: number;
+  clusterSources?: StoryClusterSource[];
+};
+
+export type FeedHealth = {
+  source: string;
+  kind: "news" | "video";
+  status: "online" | "error";
+  lastSyncedAt: string;
+  latencyMs: number;
+  error?: string;
 };
 
 export type NewsPayload = {
@@ -56,6 +79,7 @@ export type NewsPayload = {
   videoSourceNames: string[];
   newsFeedCount: number;
   videoFeedCount: number;
+  feedHealth: FeedHealth[];
   errors: string[];
   updatedAt: string;
 };

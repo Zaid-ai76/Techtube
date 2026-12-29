@@ -9,6 +9,7 @@ type EmbeddingRequest = {
   profileId?: unknown;
   contentId?: unknown;
   source?: unknown;
+  tasteEmbedding?: unknown;
 };
 
 function jsonResponse(body: object, status = 200) {
@@ -19,12 +20,18 @@ function jsonResponse(body: object, status = 200) {
 }
 
 export async function POST(request: Request) {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const suppliedKey = request.headers.get("x-gemini-api-key")?.trim();
+  const apiKey = suppliedKey || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return jsonResponse({ error: "GEMINI_API_KEY is not configured." }, 503);
+  if (apiKey.length > 512) return jsonResponse({ error: "Gemini API key is too long." }, 400);
 
   let body: EmbeddingRequest;
   try {
-    body = await request.json() as EmbeddingRequest;
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonResponse({ error: "Request body must be a JSON object." }, 400);
+    }
+    body = parsed as EmbeddingRequest;
   } catch {
     return jsonResponse({ error: "Request body must be valid JSON." }, 400);
   }
@@ -41,6 +48,15 @@ export async function POST(request: Request) {
   ) {
     return jsonResponse({ error: "Provide valid story text and identifiers." }, 400);
   }
+  if (
+    body.tasteEmbedding !== undefined &&
+    body.tasteEmbedding !== null &&
+    (!Array.isArray(body.tasteEmbedding) ||
+      body.tasteEmbedding.length !== 768 ||
+      !body.tasteEmbedding.every((value) => typeof value === "number" && Number.isFinite(value)))
+  ) {
+    return jsonResponse({ error: "Taste embeddings must contain 768 finite numbers." }, 400);
+  }
 
   try {
     const response = await fetch(
@@ -55,6 +71,7 @@ export async function POST(request: Request) {
           model: "models/gemini-embedding-001",
           content: { parts: [{ text: body.text }] },
           taskType: "RETRIEVAL_DOCUMENT",
+          outputDimensionality: 768,
         }),
         signal: AbortSignal.timeout(20_000),
         cache: "no-store",
@@ -65,49 +82,72 @@ export async function POST(request: Request) {
     const embedding = result.embedding?.values;
     if (
       !Array.isArray(embedding) ||
-      embedding.length === 0 ||
+      embedding.length !== 768 ||
       !embedding.every((value) => typeof value === "number" && Number.isFinite(value))
     ) {
       return jsonResponse({ error: "Gemini returned an invalid embedding." }, 502);
     }
 
     let synced = false;
+    let syncStatus: "not_configured" | "guest_local" | "synced" | "error" = "not_configured";
+    let syncError: string | undefined;
     const rpc = process.env.SUPABASE_VECTOR_SYNC_RPC?.trim();
     if (rpc) {
+      const accessToken = request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
       const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
       const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
-      if (!supabaseUrl || !anonKey || !/^[a-z][a-z0-9_]*$/i.test(rpc)) {
-        return jsonResponse({ error: "Configure Supabase URL, anon key, and a valid vector-sync RPC name together." }, 503);
+      if (!accessToken || typeof body.profileId !== "string") {
+        syncStatus = "guest_local";
+      } else if (!supabaseUrl || !anonKey || !/^[a-z][a-z0-9_]*$/i.test(rpc)) {
+        syncStatus = "error";
+        syncError = "Supabase vector sync configuration is incomplete.";
+      } else {
+        try {
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.profileId)) {
+            throw new Error("A Supabase-authenticated profile ID is required.");
+          }
+          const base = new URL(supabaseUrl);
+          if (base.protocol !== "https:" && base.hostname !== "localhost") {
+            throw new Error("Supabase URL must use HTTPS.");
+          }
+          const syncResponse = await fetch(new URL(`/rest/v1/rpc/${rpc}`, base), {
+            method: "POST",
+            headers: {
+              apikey: anonKey,
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              p_profile_id: body.profileId,
+              p_content_id: body.contentId,
+              p_embedding: `[${embedding.join(",")}]`,
+              p_taste_embedding: Array.isArray(body.tasteEmbedding)
+                ? `[${body.tasteEmbedding.join(",")}]`
+                : null,
+              p_source: typeof body.source === "string" ? body.source : null,
+            }),
+            signal: AbortSignal.timeout(10_000),
+            cache: "no-store",
+          });
+          if (!syncResponse.ok) {
+            throw new Error(`Supabase vector sync returned HTTP ${syncResponse.status}.`);
+          }
+          synced = true;
+          syncStatus = "synced";
+        } catch (error) {
+          syncStatus = "error";
+          syncError = error instanceof Error ? error.message : "Supabase vector sync failed.";
+        }
       }
-      const base = new URL(supabaseUrl);
-      if (base.protocol !== "https:" && base.hostname !== "localhost") {
-        return jsonResponse({ error: "Supabase URL must use HTTPS." }, 503);
-      }
-      const syncResponse = await fetch(new URL(`/rest/v1/rpc/${rpc}`, base), {
-        method: "POST",
-        headers: {
-          apikey: anonKey,
-          Authorization: `Bearer ${anonKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          profile_id: typeof body.profileId === "string" ? body.profileId : null,
-          content_id: body.contentId,
-          embedding,
-          metadata: {
-            source: typeof body.source === "string" ? body.source : null,
-          },
-        }),
-        signal: AbortSignal.timeout(10_000),
-        cache: "no-store",
-      });
-      if (!syncResponse.ok) {
-        return jsonResponse({ error: `Supabase vector sync returned HTTP ${syncResponse.status}.` }, 502);
-      }
-      synced = true;
     }
 
-    return jsonResponse({ embedding, model: "gemini-embedding-001", synced });
+    return jsonResponse({
+      embedding,
+      model: "gemini-embedding-001",
+      synced,
+      syncStatus,
+      ...(syncError ? { syncError } : {}),
+    });
   } catch {
     return jsonResponse({ error: "The embedding provider could not be reached." }, 502);
   }
