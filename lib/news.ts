@@ -90,6 +90,14 @@ export function cleanArticleText(value: unknown): string {
   return withoutUnsafeBlocks.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 }
 
+function rssPreview(value: unknown): string {
+  const text = cleanArticleText(value);
+  if (text.length <= 150) return text;
+  const prefix = text.slice(0, 149);
+  const lastSpace = prefix.lastIndexOf(" ");
+  return `${(lastSpace > 0 ? prefix.slice(0, lastSpace) : prefix).trimEnd()}…`;
+}
+
 function normalizeUrl(value: unknown, baseUrl: string): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
   try {
@@ -211,8 +219,7 @@ async function fetchArticles(
       const link = normalizeUrl(item.link, feed.url);
       if (!title || !link) return [];
 
-      const rawSummary = item.contentEncoded ?? item.content ?? item.contentSnippet;
-      let summary = cleanArticleText(rawSummary);
+      let summary = rssPreview(item.contentSnippet);
       if (
         feed.source === "Hacker News" &&
         summary.startsWith("Article URL:")
@@ -276,7 +283,7 @@ async function fetchVideos(
       const link =
         normalizeUrl(item.link, feed.url) ??
         `https://www.youtube.com/watch?v=${videoId}`;
-      const summary = cleanArticleText(item.contentSnippet ?? item.content);
+      const summary = rssPreview(item.contentSnippet);
       return [{
         id: videoId,
         videoId,

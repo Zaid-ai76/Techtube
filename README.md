@@ -1,6 +1,6 @@
 # TechTube
 
-TechTube is an installable, mobile-first Next.js PWA for technology news, creator videos, vertical Reels, watch history, browser read-aloud, and optional Gemini explainers. It uses the App Router, TypeScript, Tailwind CSS, Lucide icons, and Framer Motion. The original Streamlit prototype remains in `app.py`.
+TechTube is an installable, mobile-first Next.js PWA for technology news, creator videos, vertical Tech Shots, watch history, browser read-aloud, and optional Gemini explainers. It uses the App Router, TypeScript, Tailwind CSS, Lucide icons, and Framer Motion. The original Streamlit prototype remains in `app.py`.
 
 ## Run locally on Windows
 
@@ -22,7 +22,7 @@ npm run build
 npm run start
 ```
 
-`/api/news` fetches nine RSS news sources and the four YouTube channels below. Feeds refresh on a 15-minute cache window; individual feed failures do not block other sources. Reels mount a privacy-enhanced YouTube player only for the visible, selected video.
+`/api/news` fetches nine RSS news sources and the four YouTube channels below. Feeds refresh on a 15-minute cache window; individual feed failures do not block other sources. Tech Shots mount a privacy-enhanced YouTube player only for the visible, selected video. Article previews are limited to 150 characters and link to their original publishers.
 
 ## Gemini explainers (optional)
 
@@ -59,7 +59,8 @@ You can also add `GEMINI_API_KEY` under **Vercel Project → Settings → Enviro
 
 - News: OpenAI News, Google AI Blog, Hugging Face, MarkTechPost, MIT Technology Review AI, The Verge AI, TechCrunch, Ars Technica, and Hacker News.
 - Videos: Fireship, Two Minute Papers, OpenAI, and Google YouTube RSS feeds.
-- Mixed discovery feed, breaking-story rail, source/category search, 16:9 watch modal, Up Next, and full-screen vertical Reels.
+- Mixed discovery feed, breaking-story rail, source/category search, 16:9 watch modal, Up Next, and full-screen vertical Tech Shots.
 - Persistent dark/light mode, text size, bookmarks, video likes/saves, watch history, and preferred AI explanation language.
 - Browser speech, native share with clipboard fallback, and Gemini explainers in English or Hindi/Hinglish.
 - Installable PWA manifest, home-screen icons, safe-area layouts, and offline shell caching.
+- Original cyan-indigo TechTube identity, publisher attribution, and Legal, Sources & Privacy information in Settings.

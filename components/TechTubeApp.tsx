@@ -9,8 +9,9 @@ import {
   BookmarkCheck,
   Check,
   CirclePlay,
+  Clapperboard,
+  Copyright,
   Cpu,
-  Film,
   Headphones,
   Heart,
   Home,
@@ -25,6 +26,7 @@ import {
   Rocket,
   Search,
   Settings,
+  ShieldCheck,
   Share2,
   Sparkles,
   Sun,
@@ -56,7 +58,7 @@ import type {
 
 type Theme = "dark" | "light";
 type TextScale = "small" | "normal" | "large";
-type Section = "home" | "reels" | "ai-tools" | "saved" | "settings";
+type Section = "home" | "tech-shots" | "ai-tools" | "saved" | "settings";
 type NewsTab = "All" | "Videos" | "AI Tools" | "Future Tech" | "Big Launches";
 type SortOrder = "newest" | "oldest";
 
@@ -215,7 +217,9 @@ function isArticle(value: unknown): value is Article {
 function truncate(value: string, length: number): string {
   const trimmed = value.trim();
   if (trimmed.length <= length) return trimmed;
-  const sentence = trimmed.slice(0, length).replace(/\s+\S*$/, "");
+  const prefix = trimmed.slice(0, length - 1);
+  const lastSpace = prefix.lastIndexOf(" ");
+  const sentence = (lastSpace > 0 ? prefix.slice(0, lastSpace) : prefix).trimEnd();
   return `${sentence}…`;
 }
 
@@ -328,16 +332,20 @@ function ArticleCard({
           <span className="kicker-dot">·</span>
           <span>{readingEstimate(article)}</span>
         </div>
+        <span className="article-source-credit">Source: {article.source}</span>
         <h3 className="news-title">
-          <a href={article.link} target="_blank" rel="noreferrer">
+          <a href={article.link} target="_blank" rel="noopener noreferrer">
             {article.title}
           </a>
         </h3>
         <p className="news-summary">
           {article.summary
-            ? truncate(article.summary, 180)
+            ? truncate(article.summary, 150)
             : "Open the story for the full report and context."}
         </p>
+        <a className="article-full-link" href={article.link} target="_blank" rel="noopener noreferrer">
+          Read Full Article on {article.source} <ArrowUpRight size={15} />
+        </a>
         <div className="card-actions">
           <button
             className={`action-button ${speaking ? "action-active" : ""}`}
@@ -396,16 +404,14 @@ function VideoCard({
 }) {
   const [failed, setFailed] = useState(false);
   return (
-    <motion.button
+    <motion.article
       className="video-card"
-      onClick={onPlay}
       initial={{ opacity: 0, y: 14 }}
       whileInView={{ opacity: 1, y: 0 }}
       viewport={{ once: true, amount: 0.1 }}
       transition={{ duration: 0.32 }}
-      aria-label={`Play ${video.title} by ${video.source}`}
     >
-      <span className="video-art">
+      <button className="video-art" onClick={onPlay} aria-label={`Play ${video.title} by ${video.source}`}>
         {!failed ? (
           <Image
             src={video.thumbnail}
@@ -420,8 +426,8 @@ function VideoCard({
         )}
         <span className="video-play"><Play size={22} fill="currentColor" /></span>
         <span className="video-duration">VIDEO</span>
-      </span>
-      <span className="video-card-copy">
+      </button>
+      <div className="video-card-copy">
         <span className="video-channel-line">
           <ChannelAvatar
             source={video.source}
@@ -432,10 +438,14 @@ function VideoCard({
             <span className="video-source-time">{relativeTime(video.publishedAt)}</span>
           </span>
         </span>
-        <span className="video-title">{video.title}</span>
+        <button className="video-title video-title-button" onClick={onPlay}>{video.title}</button>
         {video.summary && <span className="video-summary">{truncate(video.summary, 120)}</span>}
-      </span>
-    </motion.button>
+        <span className="video-attribution">YouTube video · Source: {video.source}</span>
+        <a className="video-youtube-link" href={video.link} target="_blank" rel="noopener noreferrer">
+          Open on YouTube <ArrowUpRight size={14} />
+        </a>
+      </div>
+    </motion.article>
   );
 }
 
@@ -454,7 +464,7 @@ function ChannelAvatar({ source, image }: { source: string; image?: string | nul
   );
 }
 
-function ReelFeed({
+function TechShotsFeed({
   videos,
   likedIds,
   savedIds,
@@ -502,9 +512,9 @@ function ReelFeed({
   }, [videos]);
 
   return (
-    <div className="reels-screen" ref={rootRef} aria-label="TechTube Reels">
-      <button className="reels-exit" onClick={onExit} aria-label="Back to home">
-        <X size={21} strokeWidth={2} /> <span>TechTube Reels</span>
+    <div className="tech-shots-screen" ref={rootRef} aria-label="Tech Shots">
+      <button className="tech-shots-exit" onClick={onExit} aria-label="Back to home">
+        <X size={21} strokeWidth={2} /> <span>Tech Shots</span>
       </button>
       {videos.map((video) => {
         const active = activeId === video.id;
@@ -513,7 +523,7 @@ function ReelFeed({
           <article className="reel-item" key={video.id} data-reel-id={video.id}>
             {playing ? (
               <iframe
-                src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}?autoplay=0&playsinline=1&rel=0&modestbranding=1`}
+                src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}`}
                 title={`${video.title} — ${video.source}`}
                 allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                 referrerPolicy="strict-origin-when-cross-origin"
@@ -544,7 +554,7 @@ function ReelFeed({
             <div className="reel-caption">
               <div className="reel-channel">
                 <ChannelAvatar source={video.source} image={video.channelAvatar} />
-                <strong>{video.source}</strong>
+                <strong>YouTube · {video.source}</strong>
                 <span className="reel-new-pill">NEW</span>
               </div>
               <h2>{video.title}</h2>
@@ -566,12 +576,15 @@ function ReelFeed({
               </button>
               <button onClick={() => onShare(video)} aria-label="Share video"><Share2 size={24} /><span>Share</span></button>
               <button onClick={() => onListen(video)} aria-label="Listen to video title"><Headphones size={24} /><span>Listen</span></button>
-              <a href={video.link} target="_blank" rel="noreferrer" aria-label="Open on YouTube"><ArrowUpRight size={24} /><span>YouTube</span></a>
+              <a href={video.link} target="_blank" rel="noopener noreferrer" aria-label="Open on YouTube">
+                <ArrowUpRight size={24} />
+                <span>Open on YouTube ↗</span>
+              </a>
             </div>
           </article>
         );
       })}
-      {!videos.length && <div className="reels-empty">No videos are available right now.</div>}
+      {!videos.length && <div className="tech-shots-empty">No videos are available right now.</div>}
     </div>
   );
 }
@@ -617,7 +630,7 @@ function VideoPlayer({
           <div className="modal-grabber" aria-hidden="true" />
           <div className="modal-heading">
             <div>
-              <span className="modal-eyebrow">{video.source} · VIDEO & DEMOS</span>
+              <span className="modal-eyebrow">YOUTUBE VIDEO · SOURCE: {video.source}</span>
               <h2 id="video-dialog-title">{video.title}</h2>
             </div>
             <button className="icon-action close-action" onClick={onClose} aria-label="Close video player">
@@ -626,15 +639,15 @@ function VideoPlayer({
           </div>
           <div className="video-frame">
             <iframe
-              src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}?autoplay=0&playsinline=1&rel=0&modestbranding=1`}
+              src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}`}
               title={`${video.title} — ${video.source}`}
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
               referrerPolicy="strict-origin-when-cross-origin"
               allowFullScreen
             />
           </div>
-          <a className="external-video-link" href={video.link} target="_blank" rel="noreferrer">
-            Open on YouTube <ArrowUpRight size={15} />
+          <a className="external-video-link" href={video.link} target="_blank" rel="noopener noreferrer">
+            Open on YouTube ↗ <ArrowUpRight size={15} />
           </a>
           <button className="button-secondary video-explain-button" onClick={() => onExplain(video)}>
             <Sparkles size={16} /> AI Explain in Simple English / Hindi
@@ -679,6 +692,7 @@ function ExplainSheet({
   const lines = explanation
     ? explanation.split(/\n+/).map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, "").trim()).filter(Boolean)
     : [];
+  const isVideo = article.id.startsWith("video:");
   return (
     <AnimatePresence>
       <motion.div
@@ -714,6 +728,13 @@ function ExplainSheet({
           <p className="modal-eyebrow">PLAIN-ENGLISH AI TRANSLATOR</p>
           <h2 id="explain-title">The story, made simple.</h2>
           <p className="sheet-story-title">{article.title}</p>
+          <div className="explain-source-attribution">
+            <span>Source: {article.source}{isVideo ? " · YouTube" : ""}</span>
+            <a href={article.link} target="_blank" rel="noopener noreferrer">
+              {isVideo ? "Open on YouTube" : `Read Full Article on ${article.source}`} <ArrowUpRight size={14} />
+            </a>
+          </div>
+          <p className="ai-summary-label">AI Summary (Generated from RSS headline &amp; snippet)</p>
           <div className="language-toggle" role="group" aria-label="Explanation language">
             <button
               className={language === "en" ? "language-active" : ""}
@@ -761,6 +782,64 @@ function ExplainSheet({
   );
 }
 
+function LegalDialog({ onClose }: { onClose: () => void }) {
+  const newsSources = SOURCE_NAMES;
+  const videoSources = ["Fireship", "Two Minute Papers", "OpenAI", "Google"];
+
+  return (
+    <AnimatePresence>
+      <motion.div
+        className="modal-backdrop legal-backdrop"
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        onClick={onClose}
+      >
+        <motion.section
+          className="legal-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="legal-dialog-title"
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 12 }}
+          transition={{ type: "spring", damping: 28, stiffness: 280 }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="legal-dialog-header">
+            <div className="legal-dialog-icon"><ShieldCheck size={21} /></div>
+            <button className="icon-action close-action" onClick={onClose} aria-label="Close Legal, Sources & Privacy">
+              <X size={20} />
+            </button>
+          </div>
+          <p className="modal-eyebrow">ABOUT TECHTUBE</p>
+          <h2 id="legal-dialog-title">Legal, Sources &amp; Privacy</h2>
+          <div className="legal-dialog-content">
+            <section>
+              <h3><CirclePlay size={17} /> Independent aggregator</h3>
+              <p>TechTube is an independent technology discovery aggregator that indexes public RSS feeds and displays official YouTube embeds. TechTube is not affiliated with YouTube, Google, Meta, or any of the publishers listed here.</p>
+            </section>
+            <section>
+              <h3><Copyright size={17} /> Copyright &amp; takedowns</h3>
+              <p>All articles, headlines, thumbnails, videos, and trademarks belong to their respective owners. TechTube links to original publishers and uses RSS snippets for discovery; it does not host full articles or video files.</p>
+              <p>For a content removal or takedown request, email <a href="mailto:support@techtube.app?subject=Content%20removal%20request">support@techtube.app</a>.</p>
+            </section>
+            <section>
+              <h3><ShieldCheck size={17} /> Privacy</h3>
+              <p>Bookmarks, likes, watch history, preferences, and any optional Gemini API key you enter are stored in this browser&apos;s localStorage. TechTube does not use third-party advertising or ad-tracking tools. If you request an AI explanation, the selected story&apos;s headline and short RSS snippet are sent to Gemini.</p>
+            </section>
+            <section>
+              <h3><Radio size={17} /> Sources</h3>
+              <p className="legal-source-list"><strong>News:</strong> {newsSources.join(", ")}.</p>
+              <p className="legal-source-list"><strong>Video:</strong> {videoSources.join(", ")} via official YouTube embeds.</p>
+            </section>
+          </div>
+        </motion.section>
+      </motion.div>
+    </AnimatePresence>
+  );
+}
+
 export default function TechTubeApp() {
   const reduceMotion = useReducedMotion();
   const [payload, setPayload] = useState<NewsPayload | null>(null);
@@ -783,6 +862,7 @@ export default function TechTubeApp() {
   const [visibleCount, setVisibleCount] = useState(18);
   const [selectedVideo, setSelectedVideo] = useState<VideoStory | null>(null);
   const [explainTarget, setExplainTarget] = useState<Article | null>(null);
+  const [legalOpen, setLegalOpen] = useState(false);
   const [explanations, setExplanations] = useState<Record<string, string>>({});
   const [explainError, setExplainError] = useState<string | null>(null);
   const [explainLoading, setExplainLoading] = useState(false);
@@ -858,7 +938,7 @@ export default function TechTubeApp() {
   }, []);
 
   useEffect(() => {
-    if (!explainTarget && !selectedVideo) return;
+    if (!explainTarget && !selectedVideo && !legalOpen) return;
     const previousOverflow = document.body.style.overflow;
     const previousFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
@@ -875,6 +955,7 @@ export default function TechTubeApp() {
       if (event.key === "Escape") {
         setExplainTarget(null);
         setSelectedVideo(null);
+        setLegalOpen(false);
       } else if (event.key === "Tab") {
         const elements = focusable();
         if (!elements.length) return;
@@ -895,7 +976,7 @@ export default function TechTubeApp() {
       window.removeEventListener("keydown", closeOnEscape);
       previousFocus?.focus({ preventScroll: true });
     };
-  }, [explainTarget, selectedVideo]);
+  }, [explainTarget, legalOpen, selectedVideo]);
 
   useEffect(() => () => {
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
@@ -1094,7 +1175,7 @@ export default function TechTubeApp() {
         },
         body: JSON.stringify({
           title: article.title,
-          summary: article.summary,
+          summary: truncate(article.summary, 150),
           language,
         }),
       });
@@ -1170,7 +1251,7 @@ export default function TechTubeApp() {
 
   const navItems: { id: Section; label: string; icon: typeof Home }[] = [
     { id: "home", label: "Home", icon: Home },
-    { id: "reels", label: "Reels", icon: Film },
+    { id: "tech-shots", label: "Tech Shots", icon: Clapperboard },
     { id: "ai-tools", label: "AI Tools", icon: Sparkles },
     { id: "saved", label: "Saved", icon: Bookmark },
     { id: "settings", label: "Settings", icon: Settings },
@@ -1334,7 +1415,7 @@ export default function TechTubeApp() {
                             className={`trending-card ${sourceClass(article.source)}`}
                             href={article.link}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             key={article.id}
                             role="listitem"
                             initial={reduceMotion ? false : { opacity: 0, x: 16 }}
@@ -1342,11 +1423,14 @@ export default function TechTubeApp() {
                             transition={{ delay: index * 0.045 }}
                           >
                             <span className="trending-card-top">
-                              <span className="trend-source">{article.source}</span>
+                              <span className="trend-source">Source: {article.source}</span>
                               {isRecent(article) && <span className="new-pill"><i /> NEW</span>}
                             </span>
                             <span className="trending-headline">{article.title}</span>
-                            <span className="trending-time">{relativeTime(article.publishedAt)} <ArrowUpRight size={13} /></span>
+                            <span className="trending-time">
+                              <span>{relativeTime(article.publishedAt)}</span>
+                              <span>Read Full Article on {article.source} ↗</span>
+                            </span>
                           </motion.a>
                         ))}
                       </div>
@@ -1539,8 +1623,8 @@ export default function TechTubeApp() {
                 </details>
               ) : null}
             </>
-          ) : section === "reels" ? (
-            <ReelFeed
+          ) : section === "tech-shots" ? (
+            <TechShotsFeed
               videos={videos}
               likedIds={likedVideoSet}
               savedIds={savedVideoSet}
@@ -1635,6 +1719,14 @@ export default function TechTubeApp() {
                   </label>
                 </div>
               </div>
+              <button className="legal-card" onClick={() => setLegalOpen(true)}>
+                <span className="legal-card-icon"><ShieldCheck size={20} /></span>
+                <span className="legal-card-copy">
+                  <strong>Legal, Sources &amp; Privacy</strong>
+                  <span>About TechTube, attribution, takedowns, and how your data is stored.</span>
+                </span>
+                <ArrowUpRight size={18} />
+              </button>
               {(storageWarning || pwaError) && (
                 <div className="settings-notices">
                   {storageWarning && <p role="status">{storageWarning}</p>}
@@ -1716,6 +1808,10 @@ export default function TechTubeApp() {
             onSelect={(video) => openVideo(video)}
           />
         )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {legalOpen && <LegalDialog onClose={() => setLegalOpen(false)} />}
       </AnimatePresence>
     </div>
   );

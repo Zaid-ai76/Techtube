@@ -14,7 +14,7 @@ export const metadata: Metadata = {
     template: "%s · TechTube",
   },
   description:
-    "Discover technology news, creator videos, Reels, and plain-language explainers in one place.",
+    "Discover technology news, creator videos, Tech Shots, and plain-language explainers in one place.",
   applicationName: "TechTube",
   manifest: "/manifest.json",
   appleWebApp: {

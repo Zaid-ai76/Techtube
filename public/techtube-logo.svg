@@ -1,9 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#000"/>
-  <circle cx="256" cy="256" r="177" fill="none" stroke="#262626" stroke-width="14"/>
-  <circle cx="256" cy="256" r="126" fill="none" stroke="#262626" stroke-width="12"/>
-  <path d="M256 256 376 136" fill="none" stroke="#e11d48" stroke-linecap="round" stroke-width="19"/>
-  <circle cx="376" cy="136" r="16" fill="#e11d48"/>
-  <rect x="176" y="185" width="160" height="142" rx="42" fill="#e11d48"/>
-  <path d="m239 219 59 37-59 37z" fill="#fff"/>
+  <defs>
+    <linearGradient id="signal" x1="108" y1="152" x2="404" y2="379" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="276" y1="290" x2="417" y2="346" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#090B14"/>
+  <path d="M108 152h296v62H286v186h-60V214H108z" fill="url(#signal)"/>
+  <path d="M276 319h31l18-29 24 56 18-34h47" fill="none" stroke="url(#pulse)" stroke-linecap="round" stroke-linejoin="round" stroke-width="16"/>
+  <circle cx="414" cy="312" r="8" fill="#6366F1"/>
 </svg>

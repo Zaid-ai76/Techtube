@@ -1,4 +1,4 @@
-const CACHE_NAME = "techtube-shell-v1";
+const CACHE_NAME = "techtube-shell-v2";
 const NEWS_CACHE = "techtube-news-v1";
 const APP_SHELL = ["/", "/offline.html", "/manifest.json", "/icon.svg", "/techtube-logo.svg"];
 
