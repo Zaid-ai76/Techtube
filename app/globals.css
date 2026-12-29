@@ -1200,6 +1200,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     .reel-action-rail button, .reel-action-rail a { min-height:45px; }
     .settings-key-row { flex-direction:column; }
     .gemini-key-field { width:100%; }
+    .speech-player { right:max(8px,env(safe-area-inset-right)); left:max(8px,env(safe-area-inset-left)); justify-content:space-between; gap:5px; padding-right:7px; padding-left:9px; }
+    .speech-label { max-width:clamp(72px,24vw,135px); font-size:.68rem; }
   }
 
 :root {
@@ -1481,6 +1483,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .google-letter { color:#4285f4; font-size:1.12rem; font-weight:800; }
 .auth-fallback-note { margin:13px 0 0 !important; color:var(--muted-2) !important; font-size:.68rem !important; }
 .auth-error { color:#f87171 !important; }
+.auth-success { color:#86efac !important; font-size:.78rem !important; }
 .onboarding-icon { display:grid; width:42px; height:42px; place-items:center; border:1px solid var(--line); border-radius:13px; color:var(--accent-strong); background:var(--surface-2); }
 .onboarding-sheet .modal-eyebrow { display:block; margin-top:10px; }
 .topic-picks { display:flex; flex-wrap:wrap; gap:8px; margin:20px 0 13px; }

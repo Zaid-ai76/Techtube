@@ -13,22 +13,26 @@ export function AuthSheet({
   usesLocalFallback,
 }: {
   onClose: () => void;
-  onEmail: (email: string) => Promise<AuthUser>;
-  onGoogle: () => Promise<AuthUser>;
+  onEmail: (email: string, createAccount?: boolean) => Promise<AuthUser | null>;
+  onGoogle: () => Promise<AuthUser | null>;
   onComplete: (user: AuthUser) => void;
   usesLocalFallback: boolean;
 }) {
   const [email, setEmail] = useState("");
   const [mode, setMode] = useState<"signin" | "create">("signin");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const continueWithEmail = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
-      onComplete(await onEmail(email));
+      const user = await onEmail(email, mode === "create");
+      if (user) onComplete(user);
+      else setNotice(`Check ${email.trim()} for your sign-in link.`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not open your profile.");
     } finally {
@@ -39,8 +43,11 @@ export function AuthSheet({
   const continueWithGoogle = async () => {
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
-      onComplete(await onGoogle());
+      const user = await onGoogle();
+      if (user) onComplete(user);
+      else setNotice("Opening Google sign-in…");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not open your profile.");
     } finally {
@@ -83,10 +90,10 @@ export function AuthSheet({
           </div>
           <p>Save your reading list and keep your Tech Shots activity together. You can keep browsing as a guest.</p>
           <div className="auth-mode-toggle" role="group" aria-label="Account action">
-            <button aria-pressed={mode === "signin"} onClick={() => setMode("signin")}>
+            <button aria-pressed={mode === "signin"} onClick={() => { setMode("signin"); setNotice(null); }}>
               {usesLocalFallback ? "Open local profile" : "Sign in"}
             </button>
-            <button aria-pressed={mode === "create"} onClick={() => setMode("create")}>
+            <button aria-pressed={mode === "create"} onClick={() => { setMode("create"); setNotice(null); }}>
               {usesLocalFallback ? "Create local profile" : "Create account"}
             </button>
           </div>
@@ -100,7 +107,7 @@ export function AuthSheet({
                 autoComplete="email"
                 required
                 value={email}
-                onChange={(event) => setEmail(event.target.value)}
+                onChange={(event) => { setEmail(event.target.value); setNotice(null); }}
                 placeholder="you@example.com"
               />
             </div>
@@ -110,6 +117,7 @@ export function AuthSheet({
                 : mode === "signin" ? "Continue with email" : "Create account"}
               <ArrowRight size={17} />
             </button>
+            {notice && <p className="auth-success" role="status">{notice}</p>}
           </form>
           <button className="auth-google-button" onClick={() => void continueWithGoogle()} disabled={busy}>
             <span className="google-letter" aria-hidden="true">G</span>

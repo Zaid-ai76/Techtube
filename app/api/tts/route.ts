@@ -13,6 +13,16 @@ function jsonError(message: string, status: number) {
   );
 }
 
+function browserFallback() {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "Cache-Control": "no-store, max-age=0",
+      "X-TTS-Fallback": "browser",
+    },
+  });
+}
+
 function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => ({
     "&": "&amp;",
@@ -26,21 +36,22 @@ function escapeXml(value: string): string {
 export async function POST(request: Request) {
   const key = process.env.AZURE_SPEECH_KEY?.trim();
   const region = process.env.AZURE_SPEECH_REGION?.trim();
-  if (!key || !region) {
-    return jsonError("Server-side speech is not configured; use browser narration.", 503);
-  }
-  if (!/^[a-z0-9]+$/i.test(region) || key.length > 512) {
-    return jsonError("Azure Speech configuration is invalid.", 503);
-  }
 
   let body: TtsRequest;
   try {
-    body = await request.json() as TtsRequest;
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonError("Request body must be a JSON object.", 400);
+    }
+    body = parsed as TtsRequest;
   } catch {
     return jsonError("Request body must be valid JSON.", 400);
   }
   if (typeof body.text !== "string" || !body.text.trim() || body.text.length > 8_000) {
     return jsonError("Provide narration text between 1 and 8,000 characters.", 400);
+  }
+  if (!key || !region || !/^[a-z0-9]+$/i.test(region) || key.length > 512) {
+    return browserFallback();
   }
 
   const configuredVoice = process.env.AZURE_SPEECH_VOICE?.trim();
@@ -66,11 +77,11 @@ export async function POST(request: Request) {
       },
     );
     if (!response.ok) {
-      return jsonError(`Azure Speech returned HTTP ${response.status}.`, 502);
+      return browserFallback();
     }
     const audio = await response.arrayBuffer();
     if (!audio.byteLength || audio.byteLength > 8_000_000) {
-      return jsonError("Azure Speech returned an invalid or oversized audio response.", 502);
+      return browserFallback();
     }
     return new Response(audio, {
       headers: {
@@ -81,6 +92,6 @@ export async function POST(request: Request) {
       },
     });
   } catch {
-    return jsonError("Azure Speech could not be reached. Use browser narration instead.", 502);
+    return browserFallback();
   }
 }

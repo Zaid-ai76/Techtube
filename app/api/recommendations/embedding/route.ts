@@ -129,11 +129,14 @@ export async function POST(request: Request) {
             signal: AbortSignal.timeout(10_000),
             cache: "no-store",
           });
-          if (!syncResponse.ok) {
+          if (syncResponse.status === 401 || syncResponse.status === 403) {
+            syncStatus = "guest_local";
+          } else if (!syncResponse.ok) {
             throw new Error(`Supabase vector sync returned HTTP ${syncResponse.status}.`);
+          } else {
+            synced = true;
+            syncStatus = "synced";
           }
-          synced = true;
-          syncStatus = "synced";
         } catch (error) {
           syncStatus = "error";
           syncError = error instanceof Error ? error.message : "Supabase vector sync failed.";

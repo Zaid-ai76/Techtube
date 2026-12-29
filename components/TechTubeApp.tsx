@@ -33,6 +33,7 @@ import {
   Settings,
   ShieldCheck,
   Share2,
+  SkipForward,
   Sparkles,
   Sun,
   ThumbsDown,
@@ -158,6 +159,7 @@ const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.engagements,
   STORAGE_KEYS.readDays,
   STORAGE_KEYS.geminiKey,
+  STORAGE_KEYS.followedSources,
   STORAGE_KEYS.dismissedItems,
   STORAGE_KEYS.downgradedSources,
   STORAGE_KEYS.recentSearches,
@@ -166,7 +168,7 @@ const PROFILE_DATA_KEYS = [
   STORAGE_KEYS.reviewLinks,
   STORAGE_KEYS.storyEmbeddings,
 ] as const;
-const PROFILE_DATA_MIGRATION_KEY = "techtube:profile-data-migrated:v1";
+const PROFILE_DATA_MIGRATION_KEY = "techtube:profile-data-migrated:v2";
 const EMPTY_ARTICLES: Article[] = [];
 const EMPTY_VIDEOS: VideoStory[] = [];
 
@@ -1435,7 +1437,7 @@ export default function TechTubeApp() {
   const [theme, persistTheme] = usePersistentValue(STORAGE_KEYS.theme, "dark", parseTheme);
   const [textScale, persistTextScale] = usePersistentValue(STORAGE_KEYS.textScale, "normal", parseTextScale);
   const [sidebarCollapsed, persistSidebarCollapsed] = usePersistentValue(STORAGE_KEYS.sidebarCollapsed, false, (value) => value === "true");
-  const [followedSources, persistFollowedSources] = usePersistentValue(STORAGE_KEYS.followedSources, [] as string[], parseStringArray, JSON.stringify);
+  const [followedSources, persistFollowedSources] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.followedSources, profileId), [] as string[], parseStringArray, JSON.stringify);
   const [dismissedItems, persistDismissedItems] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.dismissedItems, profileId), [] as string[], parseStringArray, JSON.stringify);
   const [downgradedSources, persistDowngradedSources] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.downgradedSources, profileId), {} as SourcePenalties, parseSourcePenalties, JSON.stringify);
   const [recentSearches, persistRecentSearches] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.recentSearches, profileId), [] as string[], (value) => dedupeRecentSearches(parseStringArray(value)), JSON.stringify);
@@ -1493,6 +1495,9 @@ export default function TechTubeApp() {
   const activeSpeechVoiceRef = useRef<string | null>(null);
   const serverAudioRef = useRef<HTMLAudioElement | null>(null);
   const serverAudioUrlRef = useRef<string | null>(null);
+  const briefingQueueRef = useRef<{ items: Article[]; index: number } | null>(null);
+  const advanceBriefingRef = useRef<(completedId?: string) => void>(() => undefined);
+  const playBriefingItemRef = useRef<(index: number) => void>(() => undefined);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
   const lastRefreshAtRef = useRef(0);
@@ -2176,17 +2181,10 @@ export default function TechTubeApp() {
       setAuthOpen(true);
       return;
     }
-    void syncProfile({
-      bookmarks,
-      likedArticles,
-      savedVideos,
-      likedVideos,
-      interests,
-      engagements,
-    }).then((synced) => {
+    void syncProfile({ interests }).then((synced) => {
       showToast(synced
-        ? "Bookmarks and preferences synced"
-        : "Saved locally — connect an account provider to sync across devices");
+        ? "Topic preferences synced"
+        : "Your profile data remains saved on this browser");
     }).catch(() => {
       showToast("Sync failed — your local data is safe");
     });
@@ -2231,6 +2229,7 @@ export default function TechTubeApp() {
   const playServerNarration = async (
     session: SpeechSession,
     rate: number,
+    onPlaybackError: () => void,
   ): Promise<boolean> => {
     if (!navigator.onLine || session.resumeAt > 0) return false;
     const controller = new AbortController();
@@ -2269,15 +2268,13 @@ export default function TechTubeApp() {
         activeSpeechVoiceRef.current = null;
         setSpeakingId(null);
         setSpeechPaused(false);
+        advanceBriefingRef.current(session.id);
       };
       audio.onerror = () => {
         if (speechSessionRef.current !== session) return;
         releaseServerAudio();
-        speechSessionRef.current = null;
         activeSpeechVoiceRef.current = null;
-        setSpeakingId(null);
-        setSpeechPaused(false);
-        setLoadError("Server narration could not play. Try Listen again to use your browser voice.");
+        onPlaybackError();
       };
       await audio.play();
       return true;
@@ -2296,6 +2293,7 @@ export default function TechTubeApp() {
     rateOverride?: number,
     resumeAt = 0,
   ) => {
+    if (!label.startsWith("Morning Brief")) briefingQueueRef.current = null;
     const story = id.startsWith("video:")
       ? videos.find((video) => video.id === id.slice("video:".length))
       : [...articles, ...bookmarks].find((article) => article.id === id);
@@ -2306,10 +2304,18 @@ export default function TechTubeApp() {
     speechRef.current = null;
     const session: SpeechSession = { text, id, label, resumeAt: startAt };
     speechSessionRef.current = session;
+    setSpeakingId(id);
+    setSpeechLabel(label);
+    setSpeechPaused(false);
+    let browserStarted = false;
     const startBrowserNarration = () => {
+      if (browserStarted) return;
+      browserStarted = true;
       if (speechSessionRef.current !== session || !("speechSynthesis" in window)) {
         if (!("speechSynthesis" in window)) {
           speechSessionRef.current = null;
+          setSpeakingId(null);
+          briefingQueueRef.current = null;
           setLoadError("Text-to-speech is not available in this browser.");
         }
         return;
@@ -2342,6 +2348,7 @@ export default function TechTubeApp() {
         activeSpeechVoiceRef.current = null;
         setSpeakingId(null);
         setSpeechPaused(false);
+        advanceBriefingRef.current(session.id);
       };
       utterance.onerror = () => {
         if (speechRef.current !== utterance) return;
@@ -2350,13 +2357,68 @@ export default function TechTubeApp() {
         activeSpeechVoiceRef.current = null;
         setSpeakingId(null);
         setSpeechPaused(false);
+        advanceBriefingRef.current(session.id);
       };
       speechRef.current = utterance;
       window.speechSynthesis.speak(utterance);
     };
-    void playServerNarration(session, rateOverride ?? speechRate).then((played) => {
-      if (!played) startBrowserNarration();
-    });
+    void playServerNarration(session, rateOverride ?? speechRate, startBrowserNarration)
+      .then((played) => {
+        if (!played) startBrowserNarration();
+      })
+      .catch(() => {
+        if (speechSessionRef.current !== session) return;
+        speechSessionRef.current = null;
+        setSpeakingId(null);
+        briefingQueueRef.current = null;
+        setLoadError("Narration could not start. Try another story or your browser's speech settings.");
+      });
+  };
+
+  const playBriefingItem = (index: number) => {
+    const queue = briefingQueueRef.current;
+    const article = queue?.items[index];
+    if (!queue || !article) {
+      briefingQueueRef.current = null;
+      setSpeakingId(null);
+      setSpeechPaused(false);
+      return;
+    }
+    queue.index = index;
+    speakText(
+      `${article.title}. ${truncate(article.summary, 150)}`,
+      article.id,
+      `Morning Brief ${index + 1} of ${queue.items.length}`,
+    );
+  };
+  playBriefingItemRef.current = playBriefingItem;
+
+  const advanceBriefing = (completedId?: string) => {
+    const queue = briefingQueueRef.current;
+    if (!queue) return;
+    const currentItem = queue.items[queue.index];
+    if (completedId && currentItem?.id !== completedId) return;
+    if (queue.index + 1 >= queue.items.length) {
+      briefingQueueRef.current = null;
+      setSpeakingId(null);
+      setSpeechPaused(false);
+      return;
+    }
+    playBriefingItemRef.current(queue.index + 1);
+  };
+  advanceBriefingRef.current = advanceBriefing;
+
+  const skipBriefing = () => {
+    const queue = briefingQueueRef.current;
+    if (!queue) return;
+    const currentId = queue.items[queue.index]?.id;
+    releaseServerAudio();
+    speechRef.current = null;
+    speechSessionRef.current = null;
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    setSpeakingId(null);
+    setSpeechPaused(false);
+    advanceBriefingRef.current(currentId);
   };
 
   const toggleSpeechPlayback = () => {
@@ -2383,6 +2445,7 @@ export default function TechTubeApp() {
   };
 
   const stopSpeech = () => {
+    briefingQueueRef.current = null;
     releaseServerAudio();
     speechRef.current = null;
     speechSessionRef.current = null;
@@ -2421,12 +2484,11 @@ export default function TechTubeApp() {
   };
 
   const playMorningTopFive = () => {
-    const topFive = articles.slice(0, 5);
+    const topFive = primaryClusterItems(articles).slice(0, 5);
     if (!topFive.length) return;
-    const script = `Your TechTube morning top five. ${topFive
-      .map((article, index) => `Number ${index + 1}. ${article.title}. ${article.summary}`)
-      .join(". ")}`;
-    speakText(script, "morning-top-five", "Morning Top 5");
+    stopSpeech();
+    briefingQueueRef.current = { items: topFive, index: 0 };
+    playBriefingItemRef.current(0);
   };
 
   const requestStoryEmbedding = async (item: Article | VideoStory) => {
@@ -2439,10 +2501,11 @@ export default function TechTubeApp() {
         headers: {
           "Content-Type": "application/json",
           ...(geminiKey.trim() ? { "x-gemini-api-key": geminiKey.trim() } : {}),
+          ...(user?.accessToken ? { Authorization: `Bearer ${user.accessToken}` } : {}),
         },
         body: JSON.stringify({
           contentId: item.id,
-          profileId: profileId ?? undefined,
+          profileId: user?.accessToken ? profileId ?? undefined : undefined,
           source: item.source,
           text: `${item.title}\n${truncate(item.summary, 150)}`,
           ...(currentTaste ? { tasteEmbedding: currentTaste } : {}),
@@ -2974,6 +3037,11 @@ export default function TechTubeApp() {
                 <button className="speech-control" onClick={toggleSpeechPlayback} aria-label={speechPaused ? "Resume speech" : "Pause speech"}>
                   {speechPaused ? <Play size={16} /> : <Pause size={16} />}
                 </button>
+                {speechLabel.startsWith("Morning Brief") && (
+                  <button className="speech-control" onClick={skipBriefing} aria-label="Skip to next briefing story">
+                    <SkipForward size={16} />
+                  </button>
+                )}
                 <button className="speech-speed-button" onClick={cycleSpeechSpeed} aria-label={`Speech speed ${speechRate === 1.25 ? "1.25" : speechRate === 1.5 ? "1.5" : "1"} times. Change speed`}>
                   {speechRate === 1.25 ? "1.25×" : speechRate === 1.5 ? "1.5×" : "1×"}
                 </button>
@@ -3156,7 +3224,7 @@ export default function TechTubeApp() {
                   <h2>Saved for later<span>.</span></h2>
                   <p>Your stories stay on this device, ready when you are.</p>
                   <button className="button-secondary sync-button" onClick={requestAccountSync}>
-                    <CloudUpload size={16} /> {user ? "Sync bookmarks & likes" : "Sign in to sync"}
+                    <CloudUpload size={16} /> {user ? "Sync topic preferences" : "Sign in to sync"}
                   </button>
                 </section>
               )}
@@ -3468,7 +3536,7 @@ export default function TechTubeApp() {
             <section className="library-view">
               <div className="library-profile">
                 <span className="library-avatar">{user?.name?.charAt(0).toUpperCase() ?? "Y"}</span>
-                <div><span className="eyebrow">YOUR TECHTUBE</span><h1>{user?.name ?? "Guest"}<span>.</span></h1><p>Local Device Account / Test Mode · data stays in this browser.</p></div>
+                <div><span className="eyebrow">YOUR TECHTUBE</span><h1>{user?.name ?? "Guest"}<span>.</span></h1><p>{user && !usesLocalFallback ? "Supabase account · local collections are scoped to your account ID." : user ? "Local Device Account / Test Mode · data stays in this browser." : "Guest profile · saved data remains on this browser."}</p></div>
                 <button className="button-secondary" onClick={() => openSection("settings")}><Settings size={16} /> Settings</button>
               </div>
               <div className="library-stats"><article><strong>{bookmarks.length + savedVideos.length}</strong><span>Saved</span></article><article><strong>{likedArticles.length + likedVideos.length}</strong><span>Liked</span></article><article><strong>{readingStreak}</strong><span>Day streak</span></article></div>
@@ -3522,10 +3590,10 @@ export default function TechTubeApp() {
                   <strong>{usesLocalFallback ? "Local Device Account (Test Mode — saved on this browser)" : "Account connected"}</strong>
                   <p>{usesLocalFallback
                     ? "This test profile is stored only in this browser. It does not authenticate with Google or verify an email address."
-                    : "Your account provider can sync preferences, saved stories, and engagement."}</p>
+                    : "Topic preferences can sync to your account. Saved stories and activity stay on this browser."}</p>
                 </div>
                 <button className="button-secondary" onClick={requestAccountSync}>
-                  <CloudUpload size={16} /> Sync data
+                  <CloudUpload size={16} /> Sync topic preferences
                 </button>
               </div>
               <button className="button-secondary profile-signout" onClick={handleSignOut}>

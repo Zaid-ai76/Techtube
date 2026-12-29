@@ -10,6 +10,8 @@ import {
   type ReactNode,
 } from "react";
 import {
+  getAuthAdapter,
+  isSupabaseAuthConfigured,
   localAuthAdapter,
   type AuthAdapter,
   type AuthUser,
@@ -19,8 +21,8 @@ type AuthContextValue = {
   user: AuthUser | null;
   ready: boolean;
   usesLocalFallback: boolean;
-  signInWithEmail: (email: string) => Promise<AuthUser>;
-  signInWithGoogle: () => Promise<AuthUser>;
+  signInWithEmail: (email: string, createAccount?: boolean) => Promise<AuthUser | null>;
+  signInWithGoogle: () => Promise<AuthUser | null>;
   signOut: () => Promise<void>;
   syncProfile: (data: unknown) => Promise<boolean>;
 };
@@ -29,46 +31,82 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({
   children,
-  adapter = localAuthAdapter,
+  adapter = getAuthAdapter(),
 }: {
   children: ReactNode;
   adapter?: AuthAdapter;
 }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [ready, setReady] = useState(false);
+  const [usesLocalFallback, setUsesLocalFallback] = useState(
+    () => adapter === localAuthAdapter || !isSupabaseAuthConfigured(),
+  );
 
   useEffect(() => {
     let active = true;
-    void Promise.resolve().then(() => {
-      if (!active) return;
-      try {
-        setUser(adapter.restore());
-      } catch {
-        setUser(null);
-      } finally {
-        setReady(true);
-      }
+    const setAuthUser = (nextUser: AuthUser | null) => {
+      setUser(nextUser);
+      setUsesLocalFallback(
+        adapter === localAuthAdapter ||
+          !isSupabaseAuthConfigured() ||
+          Boolean(nextUser?.id.startsWith("local:")),
+      );
+    };
+    const unsubscribe = adapter.onAuthStateChange?.((nextUser) => {
+      if (active) setAuthUser(nextUser);
     });
+    void Promise.resolve()
+      .then(() => adapter.restore())
+      .then((nextUser) => {
+        if (active) setAuthUser(nextUser);
+      })
+      .catch(() => {
+        if (active) setAuthUser(null);
+      })
+      .finally(() => {
+        if (active) setReady(true);
+      });
     return () => {
       active = false;
+      unsubscribe?.();
     };
   }, [adapter]);
 
-  const signInWithEmail = useCallback(async (email: string) => {
-    const nextUser = await adapter.signInWithEmail(email);
-    setUser(nextUser);
+  const signInWithEmail = useCallback(async (email: string, createAccount = false) => {
+    const nextUser = await adapter.signInWithEmail(email, createAccount);
+    if (nextUser) {
+      setUser(nextUser);
+      setUsesLocalFallback(
+        adapter === localAuthAdapter ||
+          !isSupabaseAuthConfigured() ||
+          Boolean(nextUser.id.startsWith("local:")),
+      );
+    }
     return nextUser;
   }, [adapter]);
 
   const signInWithGoogle = useCallback(async () => {
     const nextUser = await adapter.signInWithGoogle();
-    setUser(nextUser);
+    if (nextUser) {
+      setUser(nextUser);
+      setUsesLocalFallback(
+        adapter === localAuthAdapter ||
+          !isSupabaseAuthConfigured() ||
+          Boolean(nextUser.id.startsWith("local:")),
+      );
+    }
     return nextUser;
   }, [adapter]);
 
   const signOut = useCallback(async () => {
-    await adapter.signOut();
-    setUser(null);
+    try {
+      await adapter.signOut();
+    } finally {
+      setUser(null);
+      setUsesLocalFallback(
+        adapter === localAuthAdapter || !isSupabaseAuthConfigured(),
+      );
+    }
   }, [adapter]);
 
   const syncProfile = useCallback(async (data: unknown) => {
@@ -80,12 +118,12 @@ export function AuthProvider({
   const value = useMemo<AuthContextValue>(() => ({
     user,
     ready,
-    usesLocalFallback: adapter === localAuthAdapter,
+    usesLocalFallback,
     signInWithEmail,
     signInWithGoogle,
     signOut,
     syncProfile,
-  }), [adapter, ready, signInWithEmail, signInWithGoogle, signOut, syncProfile, user]);
+  }), [ready, signInWithEmail, signInWithGoogle, signOut, syncProfile, user, usesLocalFallback]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
