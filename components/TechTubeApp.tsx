@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import appPackage from "../package.json";
 import {
   Activity,
   ArrowUpRight,
@@ -10,6 +11,7 @@ import {
   Check,
   CirclePlay,
   Clapperboard,
+  CloudUpload,
   Copyright,
   Cpu,
   Headphones,
@@ -17,6 +19,7 @@ import {
   Home,
   Languages,
   LoaderCircle,
+  LogOut,
   Moon,
   Pause,
   Play,
@@ -32,7 +35,9 @@ import {
   Sun,
   TrendingUp,
   Video,
+  UserRound,
   Volume2,
+  VolumeX,
   X,
   Zap,
 } from "lucide-react";
@@ -55,12 +60,37 @@ import type {
   NewsPayload,
   VideoStory,
 } from "@/lib/types";
+import {
+  TOPIC_OPTIONS,
+  getTopicsForText,
+  rankByTopicAffinity,
+  type TopicId,
+  type TopicScores,
+} from "@/lib/recommendations";
+import { chooseNarrationVoice, rankNarrationVoices, voiceAccent } from "@/lib/voices";
+import { useAuth } from "@/components/AuthProvider";
+import { AuthSheet } from "@/components/AuthSheet";
+import { InterestOnboarding } from "@/components/InterestOnboarding";
 
 type Theme = "dark" | "light";
 type TextScale = "small" | "normal" | "large";
-type Section = "home" | "tech-shots" | "ai-tools" | "saved" | "settings";
+type Section = "home" | "tech-shots" | "ai-tools" | "saved" | "profile" | "settings";
 type NewsTab = "All" | "Videos" | "AI Tools" | "Future Tech" | "Big Launches";
 type SortOrder = "newest" | "oldest";
+type EngagementMetric = "likes" | "shares" | "bookmarks";
+type EngagementCounts = Record<EngagementMetric, number>;
+type EngagementMap = Record<string, EngagementCounts>;
+type FeedMode = "for-you" | "latest";
+type SpeechSession = {
+  text: string;
+  id: string;
+  label: string;
+  resumeAt: number;
+};
+const EMPTY_ENGAGEMENTS: EngagementMap = {};
+const EMPTY_TOPIC_SCORES: TopicScores = {};
+const NEWS_CACHE_KEY = "techtube:news-cache:v1";
+const APP_VERSION = appPackage.version;
 
 const NEWS_TABS: NewsTab[] = [
   "All",
@@ -90,9 +120,47 @@ const STORAGE_KEYS = {
   textScale: "tech-radar:text-size:v1",
   speechRate: "tech-radar:speech-rate:v1",
   explainLanguage: "tech-radar:explain-language:v1",
+  likedArticles: "techtube:liked-articles:v1",
+  interests: "techtube:topic-interests:v1",
+  onboarding: "techtube:onboarding-complete:v1",
+  engagements: "techtube:engagements:v1",
+  speechVoice: "techtube:speech-voice:v1",
+  readDays: "techtube:reading-days:v1",
 };
+const PROFILE_DATA_KEYS = [
+  STORAGE_KEYS.bookmarks,
+  STORAGE_KEYS.savedVideos,
+  STORAGE_KEYS.likedVideos,
+  STORAGE_KEYS.watchHistory,
+  STORAGE_KEYS.likedArticles,
+  STORAGE_KEYS.interests,
+  STORAGE_KEYS.onboarding,
+  STORAGE_KEYS.engagements,
+  STORAGE_KEYS.readDays,
+  STORAGE_KEYS.geminiKey,
+] as const;
+const PROFILE_DATA_MIGRATION_KEY = "techtube:profile-data-migrated:v1";
 const EMPTY_ARTICLES: Article[] = [];
 const EMPTY_VIDEOS: VideoStory[] = [];
+
+function scopedProfileKey(key: string, profileId: string | null): string {
+  return `${key}:profile:${encodeURIComponent(profileId ?? "guest")}`;
+}
+
+function migrateLegacyProfileData(profileId: string | null): void {
+  const migrationKey = `${PROFILE_DATA_MIGRATION_KEY}:${encodeURIComponent(profileId ?? "guest")}`;
+  if (window.localStorage.getItem(migrationKey) === "true") return;
+  for (const key of PROFILE_DATA_KEYS) {
+    const scopedKey = scopedProfileKey(key, profileId);
+    const legacyValue = window.localStorage.getItem(key);
+    if (legacyValue !== null && window.localStorage.getItem(scopedKey) === null) {
+      window.localStorage.setItem(scopedKey, legacyValue);
+    }
+    window.localStorage.removeItem(key);
+    window.dispatchEvent(new CustomEvent("tech-radar-storage", { detail: scopedKey }));
+  }
+  window.localStorage.setItem(migrationKey, "true");
+}
 
 function subscribeToStorage(key: string, callback: () => void): () => void {
   const onStorage = (event: StorageEvent) => {
@@ -135,6 +203,8 @@ function isVideoStory(value: unknown): value is VideoStory {
   const record = value as Record<string, unknown>;
   return ["id", "videoId", "title", "link", "source", "summary", "thumbnail"]
     .every((key) => typeof record[key] === "string") &&
+    typeof record.videoId === "string" &&
+    /^[A-Za-z0-9_-]{11}$/.test(record.videoId) &&
     (record.publishedAt === null || typeof record.publishedAt === "string") &&
     (record.channelAvatar === undefined || record.channelAvatar === null || typeof record.channelAvatar === "string");
 }
@@ -150,11 +220,100 @@ function parseVideoStories(value: string): VideoStory[] {
 
 function parseSpeechRate(value: string): number {
   const rate = Number(value);
-  return [1, 1.25, 1.5].includes(rate) ? rate : 1;
+  return [0.98, 1, 1.25, 1.5].includes(rate) ? rate : 0.98;
 }
 
 function parseExplanationLanguage(value: string): ExplanationLanguage {
   return value === "hi" ? "hi" : "en";
+}
+
+function parseStringArray(value: string): string[] {
+  try {
+    const stored: unknown = JSON.parse(value);
+    return Array.isArray(stored)
+      ? stored.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseTopicScores(value: string): TopicScores {
+  try {
+    const stored: unknown = JSON.parse(value);
+    if (!stored || typeof stored !== "object") return {};
+    return Object.fromEntries(
+      TOPIC_OPTIONS.flatMap(({ id }) => {
+        const score = (stored as Record<string, unknown>)[id];
+        return typeof score === "number" && Number.isFinite(score) && score > 0
+          ? [[id, score]]
+          : [];
+      }),
+    ) as TopicScores;
+  } catch {
+    return {};
+  }
+}
+
+function parseEngagements(value: string): EngagementMap {
+  try {
+    const stored: unknown = JSON.parse(value);
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+    return Object.fromEntries(
+      Object.entries(stored as Record<string, unknown>).flatMap(([id, entry]) => {
+        if (!entry || typeof entry !== "object") return [];
+        const counts = entry as Record<string, unknown>;
+        return [[id, {
+          likes: typeof counts.likes === "number" ? Math.max(0, counts.likes) : 0,
+          shares: typeof counts.shares === "number" ? Math.max(0, counts.shares) : 0,
+          bookmarks: typeof counts.bookmarks === "number" ? Math.max(0, counts.bookmarks) : 0,
+        }]];
+      }),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function readCachedNews(): NewsPayload | null {
+  try {
+    const raw = window.localStorage.getItem(NEWS_CACHE_KEY);
+    if (!raw) return null;
+    const stored: unknown = JSON.parse(raw);
+    if (!stored || typeof stored !== "object") return null;
+    const record = stored as Record<string, unknown>;
+    if (!Array.isArray(record.articles) || !Array.isArray(record.videos)) return null;
+    return {
+      articles: record.articles.filter(isArticle),
+      videos: record.videos.filter(isVideoStory),
+      activeSources: Array.isArray(record.activeSources)
+        ? record.activeSources.filter((item): item is string => typeof item === "string")
+        : [],
+      activeVideoSources: Array.isArray(record.activeVideoSources)
+        ? record.activeVideoSources.filter((item): item is string => typeof item === "string")
+        : [],
+      errors: Array.isArray(record.errors)
+        ? record.errors.filter((item): item is string => typeof item === "string")
+        : [],
+      updatedAt: typeof record.updatedAt === "string"
+        ? record.updatedAt
+        : new Date(0).toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedNews(payload: NewsPayload): void {
+  try {
+    window.localStorage.setItem(NEWS_CACHE_KEY, JSON.stringify({
+      ...payload,
+      articles: payload.articles.slice(0, 300),
+      videos: payload.videos.slice(0, 100),
+    }));
+  } catch {
+    // The service-worker cache remains available if browser storage is full or disabled.
+  }
 }
 
 function usePersistentValue<T>(
@@ -296,23 +455,31 @@ function ArticleArtwork({ article }: { article: Article }) {
 function ArticleCard({
   article,
   saved,
+  liked,
+  counts,
   speaking,
   feedback,
   reducedMotion,
   onSave,
+  onLike,
   onExplain,
   onListen,
   onShare,
+  onRead,
 }: {
   article: Article;
   saved: boolean;
+  liked: boolean;
+  counts: EngagementCounts;
   speaking: boolean;
   feedback: boolean;
   reducedMotion: boolean;
   onSave: () => void;
+  onLike: () => void;
   onExplain: () => void;
   onListen: () => void;
   onShare: () => void;
+  onRead: () => void;
 }) {
   return (
     <motion.article
@@ -334,7 +501,7 @@ function ArticleCard({
         </div>
         <span className="article-source-credit">Source: {article.source}</span>
         <h3 className="news-title">
-          <a href={article.link} target="_blank" rel="noopener noreferrer">
+          <a href={article.link} target="_blank" rel="noopener noreferrer" onClick={onRead}>
             {article.title}
           </a>
         </h3>
@@ -343,9 +510,16 @@ function ArticleCard({
             ? truncate(article.summary, 150)
             : "Open the story for the full report and context."}
         </p>
-        <a className="article-full-link" href={article.link} target="_blank" rel="noopener noreferrer">
+        <a className="article-full-link" href={article.link} target="_blank" rel="noopener noreferrer" onClick={onRead}>
           Read Full Article on {article.source} <ArrowUpRight size={15} />
         </a>
+        <div className="card-engagement" aria-label="Your local activity">
+          <button className={liked ? "engagement-active" : ""} onClick={onLike} aria-pressed={liked} aria-label={liked ? "Unlike story" : "Like story"}>
+            <Heart size={14} fill={liked ? "currentColor" : "none"} /> {counts.likes}
+          </button>
+          <span aria-label={`${counts.shares} shares`}><Share2 size={14} /> {counts.shares}</span>
+          <span aria-label={`${counts.bookmarks} bookmarks`}><Bookmark size={14} /> {counts.bookmarks}</span>
+        </div>
         <div className="card-actions">
           <button
             className={`action-button ${speaking ? "action-active" : ""}`}
@@ -398,9 +572,21 @@ function ArticleSkeleton({ index }: { index: number }) {
 function VideoCard({
   video,
   onPlay,
+  counts,
+  liked,
+  saved,
+  onLike,
+  onSave,
+  onShare,
 }: {
   video: VideoStory;
   onPlay: () => void;
+  counts: EngagementCounts;
+  liked: boolean;
+  saved: boolean;
+  onLike: () => void;
+  onSave: () => void;
+  onShare: () => void;
 }) {
   const [failed, setFailed] = useState(false);
   return (
@@ -444,6 +630,15 @@ function VideoCard({
         <a className="video-youtube-link" href={video.link} target="_blank" rel="noopener noreferrer">
           Open on YouTube <ArrowUpRight size={14} />
         </a>
+        <div className="card-engagement" aria-label="Your local activity">
+          <button className={liked ? "engagement-active" : ""} onClick={onLike} aria-pressed={liked} aria-label={liked ? "Unlike video" : "Like video"}>
+            <Heart size={14} fill={liked ? "currentColor" : "none"} /> {counts.likes}
+          </button>
+          <button className={saved ? "engagement-active" : ""} onClick={onSave} aria-pressed={saved} aria-label={saved ? "Remove video from saved" : "Save video"}>
+            <Bookmark size={14} fill={saved ? "currentColor" : "none"} /> {counts.bookmarks}
+          </button>
+          <button onClick={onShare} aria-label={`Share ${video.title}`}><Share2 size={14} /> {counts.shares}</button>
+        </div>
       </div>
     </motion.article>
   );
@@ -464,91 +659,162 @@ function ChannelAvatar({ source, image }: { source: string; image?: string | nul
   );
 }
 
+function sendYouTubeCommand(
+  frame: HTMLIFrameElement | null,
+  command: "mute" | "unMute" | "playVideo" | "pauseVideo",
+): void {
+  frame?.contentWindow?.postMessage(
+    JSON.stringify({ event: "command", func: command, args: [] }),
+    "https://www.youtube-nocookie.com",
+  );
+}
+
 function TechShotsFeed({
   videos,
   likedIds,
   savedIds,
+  getCounts,
   onLike,
   onSave,
   onShare,
   onListen,
+  onExplain,
   onWatch,
   onExit,
 }: {
   videos: VideoStory[];
   likedIds: Set<string>;
   savedIds: Set<string>;
+  getCounts: (id: string) => EngagementCounts;
   onLike: (video: VideoStory) => void;
   onSave: (video: VideoStory) => void;
   onShare: (video: VideoStory) => void;
   onListen: (video: VideoStory) => void;
+  onExplain: (video: VideoStory) => void;
   onWatch: (video: VideoStory) => void;
   onExit: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [playingId, setPlayingId] = useState<string | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const prefetchedMetadataRef = useRef(new Map<string, Pick<VideoStory, "videoId" | "title" | "source" | "publishedAt" | "link">>());
+  const [activeId, setActiveId] = useState<string | null>(() => videos[0]?.id ?? null);
+  const [unmutedId, setUnmutedId] = useState<string | null>(null);
+  const activeIdRef = useRef<string | null>(null);
+  const playerReadyIdRef = useRef<string | null>(null);
+  const unmutedIdRef = useRef<string | null>(null);
+  const activeIndex = videos.findIndex((video) => video.id === activeId);
 
   useEffect(() => {
     const root = rootRef.current;
     if (!root || !videos.length) return;
     const nodes = Array.from(root.querySelectorAll<HTMLElement>("[data-reel-id]"));
-    if (!("IntersectionObserver" in window)) return;
+    if (!("IntersectionObserver" in window)) {
+      activeIdRef.current = videos[0].id;
+      return;
+    }
     const observer = new IntersectionObserver(
       (entries) => {
         const mostVisible = entries
-          .filter((entry) => entry.isIntersecting)
+          .filter((entry) => entry.isIntersecting && entry.intersectionRatio >= 0.7)
           .sort((left, right) => right.intersectionRatio - left.intersectionRatio)[0];
         if (mostVisible) {
           const nextId = (mostVisible.target as HTMLElement).dataset.reelId ?? null;
+          if (activeIdRef.current !== nextId) {
+            if (activeIdRef.current && playerReadyIdRef.current === activeIdRef.current) {
+              sendYouTubeCommand(iframeRef.current, "pauseVideo");
+            }
+            unmutedIdRef.current = null;
+            setUnmutedId(null);
+          }
+          activeIdRef.current = nextId;
           setActiveId(nextId);
-          setPlayingId((current) => current === nextId ? current : null);
+        } else if (activeIdRef.current && entries.some(
+          (entry) => entry.target === nodes.find((node) => node.dataset.reelId === activeIdRef.current),
+        )) {
+          if (playerReadyIdRef.current === activeIdRef.current) {
+            sendYouTubeCommand(iframeRef.current, "pauseVideo");
+          }
+          activeIdRef.current = null;
+          playerReadyIdRef.current = null;
+          setActiveId(null);
         }
       },
-      { root, threshold: [0.35, 0.6, 0.8] },
+      { root, threshold: 0.7 },
     );
     nodes.forEach((node) => observer.observe(node));
     return () => observer.disconnect();
   }, [videos]);
 
+  useEffect(() => {
+    if (!activeId) return;
+    const currentIndex = videos.findIndex((video) => video.id === activeId);
+    const nextVideo = videos[currentIndex + 1];
+    if (!nextVideo) return;
+    prefetchedMetadataRef.current.set(nextVideo.id, {
+      videoId: nextVideo.videoId,
+      title: nextVideo.title,
+      source: nextVideo.source,
+      publishedAt: nextVideo.publishedAt,
+      link: nextVideo.link,
+    });
+    const thumbnailWarmup = new window.Image();
+    thumbnailWarmup.src = nextVideo.thumbnail;
+  }, [activeId, videos]);
+
+  useEffect(() => () => {
+    if (playerReadyIdRef.current && playerReadyIdRef.current === activeIdRef.current) {
+      sendYouTubeCommand(iframeRef.current, "pauseVideo");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeId) return;
+    const activeVideo = videos.find((video) => video.id === activeId);
+    if (activeVideo) {
+      const warmedMetadata = prefetchedMetadataRef.current.get(activeVideo.id);
+      onWatch(warmedMetadata ? { ...activeVideo, ...warmedMetadata } : activeVideo);
+    }
+  }, [activeId, onWatch, videos]);
+
   return (
     <div className="tech-shots-screen" ref={rootRef} aria-label="Tech Shots">
+      <link rel="preconnect" href="https://www.youtube-nocookie.com" />
       <button className="tech-shots-exit" onClick={onExit} aria-label="Back to home">
         <X size={21} strokeWidth={2} /> <span>Tech Shots</span>
       </button>
       {videos.map((video) => {
         const active = activeId === video.id;
-        const playing = active && playingId === video.id;
+        const counts = getCounts(video.id);
+        const videoIndex = videos.findIndex((item) => item.id === video.id);
         return (
           <article className="reel-item" key={video.id} data-reel-id={video.id}>
-            {playing ? (
+            <div className="reel-stage">
+            {active ? (
               <iframe
-                src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}`}
+                ref={iframeRef}
+                src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.videoId)}?autoplay=1&mute=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1`}
                 title={`${video.title} — ${video.source}`}
-                allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                 referrerPolicy="strict-origin-when-cross-origin"
+                onLoad={() => {
+                  if (!iframeRef.current) return;
+                  playerReadyIdRef.current = video.id;
+                  sendYouTubeCommand(iframeRef.current, unmutedIdRef.current === video.id ? "unMute" : "mute");
+                  sendYouTubeCommand(iframeRef.current, "playVideo");
+                }}
                 allowFullScreen
               />
             ) : (
-              <button
-                className="reel-poster"
-                onClick={() => {
-                  setActiveId(video.id);
-                  setPlayingId(video.id);
-                  onWatch(video);
-                }}
-                aria-label={`Play ${video.title}`}
-              >
+              <div className="reel-poster" aria-hidden="true">
                 <Image
                   src={video.thumbnail}
                   alt=""
                   fill
                   unoptimized
                   sizes="100vw"
-                  priority={active}
+                  priority={Math.abs(videoIndex - activeIndex) <= 1}
                 />
-                <span className="reel-play-button"><Play size={26} fill="currentColor" /></span>
-              </button>
+              </div>
             )}
             <div className="reel-copy-scrim" aria-hidden="true" />
             <div className="reel-caption">
@@ -559,7 +825,28 @@ function TechShotsFeed({
               </div>
               <h2>{video.title}</h2>
               <p>{relativeTime(video.publishedAt)}{video.summary ? ` · ${truncate(video.summary, 120)}` : ""}</p>
+              <a className="reel-youtube-link" href={video.link} target="_blank" rel="noopener noreferrer">
+                Open on YouTube ↗
+              </a>
             </div>
+            {active && (
+              <button
+                className="reel-mute-toggle"
+                onClick={() => {
+                  const shouldUnmute = unmutedIdRef.current !== video.id;
+                  if (playerReadyIdRef.current === video.id) {
+                    sendYouTubeCommand(iframeRef.current, shouldUnmute ? "unMute" : "mute");
+                    if (shouldUnmute) sendYouTubeCommand(iframeRef.current, "playVideo");
+                  }
+                  unmutedIdRef.current = shouldUnmute ? video.id : null;
+                  setUnmutedId(shouldUnmute ? video.id : null);
+                }}
+                aria-label={unmutedId === video.id ? "Mute video" : "Unmute video"}
+                title={unmutedId === video.id ? "Mute video" : "Unmute video"}
+              >
+                {unmutedId === video.id ? <Volume2 size={20} /> : <VolumeX size={20} />}
+              </button>
+            )}
             <div className="reel-action-rail" aria-label="Video actions">
               <motion.button
                 whileTap={{ scale: 0.78 }}
@@ -568,18 +855,19 @@ function TechShotsFeed({
                 aria-pressed={likedIds.has(video.id)}
               >
                 <Heart size={25} strokeWidth={2} fill={likedIds.has(video.id) ? "currentColor" : "none"} />
-                <span>{likedIds.has(video.id) ? "Liked" : "Like"}</span>
+                <span>{counts.likes} · {likedIds.has(video.id) ? "Liked" : "Like"}</span>
               </motion.button>
               <button onClick={() => onSave(video)} aria-label={savedIds.has(video.id) ? "Remove saved video" : "Save video"} aria-pressed={savedIds.has(video.id)}>
                 {savedIds.has(video.id) ? <BookmarkCheck size={24} /> : <Bookmark size={24} />}
-                <span>{savedIds.has(video.id) ? "Saved" : "Save"}</span>
+                <span>{counts.bookmarks} · {savedIds.has(video.id) ? "Saved" : "Save"}</span>
               </button>
-              <button onClick={() => onShare(video)} aria-label="Share video"><Share2 size={24} /><span>Share</span></button>
-              <button onClick={() => onListen(video)} aria-label="Listen to video title"><Headphones size={24} /><span>Listen</span></button>
+              <button onClick={() => onExplain(video)} aria-label="Create an AI summary"><Sparkles size={24} /><span>AI Summary</span></button>
+              <button onClick={() => onShare(video)} aria-label="Share video"><Share2 size={24} /><span>{counts.shares} · Share</span></button>
               <a href={video.link} target="_blank" rel="noopener noreferrer" aria-label="Open on YouTube">
-                <ArrowUpRight size={24} />
-                <span>Open on YouTube ↗</span>
+                <CirclePlay size={24} /><span>Open on YouTube</span>
               </a>
+              <button onClick={() => onListen(video)} aria-label="Listen to video title"><Headphones size={24} /><span>Listen</span></button>
+            </div>
             </div>
           </article>
         );
@@ -800,10 +1088,10 @@ function LegalDialog({ onClose }: { onClose: () => void }) {
           role="dialog"
           aria-modal="true"
           aria-labelledby="legal-dialog-title"
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: 12 }}
-          transition={{ type: "spring", damping: 28, stiffness: 280 }}
+          initial={{ y: "100%" }}
+          animate={{ y: 0 }}
+          exit={{ y: "100%" }}
+          transition={{ type: "spring", damping: 30, stiffness: 300 }}
           onClick={(event) => event.stopPropagation()}
         >
           <div className="legal-dialog-header">
@@ -826,7 +1114,7 @@ function LegalDialog({ onClose }: { onClose: () => void }) {
             </section>
             <section>
               <h3><ShieldCheck size={17} /> Privacy</h3>
-              <p>Bookmarks, likes, watch history, preferences, and any optional Gemini API key you enter are stored in this browser&apos;s localStorage. TechTube does not use third-party advertising or ad-tracking tools. If you request an AI explanation, the selected story&apos;s headline and short RSS snippet are sent to Gemini.</p>
+              <p>Cached headlines, bookmarks, likes, watch history, reading streak, topic preferences, local profile, engagement counters, and any optional Gemini API key you enter are stored in this browser&apos;s localStorage. TechTube does not use third-party advertising or ad-tracking tools. If you request an AI explanation, the selected story&apos;s headline and short feed snippet are sent to Gemini.</p>
             </section>
             <section>
               <h3><Radio size={17} /> Sources</h3>
@@ -842,20 +1130,42 @@ function LegalDialog({ onClose }: { onClose: () => void }) {
 
 export default function TechTubeApp() {
   const reduceMotion = useReducedMotion();
+  const {
+    user,
+    ready: authReady,
+    usesLocalFallback,
+    signInWithEmail,
+    signInWithGoogle,
+    signOut,
+    syncProfile,
+  } = useAuth();
+  const profileId = user?.id ?? null;
   const [payload, setPayload] = useState<NewsPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [theme, persistTheme] = usePersistentValue(STORAGE_KEYS.theme, "dark", parseTheme);
   const [textScale, persistTextScale] = usePersistentValue(STORAGE_KEYS.textScale, "normal", parseTextScale);
-  const [bookmarks, persistBookmarks] = usePersistentValue(STORAGE_KEYS.bookmarks, EMPTY_ARTICLES, parseBookmarks, JSON.stringify);
-  const [savedVideos, persistSavedVideos] = usePersistentValue(STORAGE_KEYS.savedVideos, [] as VideoStory[], parseVideoStories, JSON.stringify);
-  const [likedVideos, persistLikedVideos] = usePersistentValue(STORAGE_KEYS.likedVideos, [] as VideoStory[], parseVideoStories, JSON.stringify);
-  const [watchHistory, persistWatchHistory] = usePersistentValue(STORAGE_KEYS.watchHistory, [] as VideoStory[], parseVideoStories, JSON.stringify);
-  const [geminiKey, persistGeminiKey] = usePersistentValue(STORAGE_KEYS.geminiKey, "", (value) => value);
+  const [bookmarks, persistBookmarks] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.bookmarks, profileId), EMPTY_ARTICLES, parseBookmarks, JSON.stringify);
+  const [savedVideos, persistSavedVideos] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.savedVideos, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
+  const [likedVideos, persistLikedVideos] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.likedVideos, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
+  const [likedArticles, persistLikedArticles] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.likedArticles, profileId), [] as string[], parseStringArray, JSON.stringify);
+  const [watchHistory, persistWatchHistory] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.watchHistory, profileId), [] as VideoStory[], parseVideoStories, JSON.stringify);
+  const [geminiKey, persistGeminiKey] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.geminiKey, profileId), "", (value) => value);
+  const [interests, persistInterests] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.interests, profileId), EMPTY_TOPIC_SCORES, parseTopicScores, JSON.stringify);
+  const [onboardingComplete, persistOnboardingComplete] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.onboarding, profileId), false, (value) => value === "true");
+  const [engagements, persistEngagements] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.engagements, profileId), EMPTY_ENGAGEMENTS, parseEngagements, JSON.stringify);
+  const [readDays, persistReadDays] = usePersistentValue(scopedProfileKey(STORAGE_KEYS.readDays, profileId), [] as string[], parseStringArray, JSON.stringify);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [section, setSection] = useState<Section>("home");
   const [activeTab, setActiveTab] = useState<NewsTab>("All");
+  const [feedMode, setFeedMode] = useState<FeedMode>("latest");
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authDestination, setAuthDestination] = useState<"profile" | "stay">("profile");
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [onboardingSelection, setOnboardingSelection] = useState<Set<TopicId>>(() => new Set());
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState("All sources");
   const [sortOrder, setSortOrder] = useState<SortOrder>("newest");
@@ -866,14 +1176,31 @@ export default function TechTubeApp() {
   const [explanations, setExplanations] = useState<Record<string, string>>({});
   const [explainError, setExplainError] = useState<string | null>(null);
   const [explainLoading, setExplainLoading] = useState(false);
-  const [speechRate, persistSpeechRate] = usePersistentValue(STORAGE_KEYS.speechRate, 1, parseSpeechRate);
+  const [speechRate, persistSpeechRate] = usePersistentValue(STORAGE_KEYS.speechRate, 0.98, parseSpeechRate);
+  const [speechVoiceUri, persistSpeechVoiceUri] = usePersistentValue(STORAGE_KEYS.speechVoice, "", (value) => value);
+  const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [speechLabel, setSpeechLabel] = useState("Reading story");
   const [explainLanguage, persistExplainLanguage] = usePersistentValue(STORAGE_KEYS.explainLanguage, "en", parseExplanationLanguage);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [speechPaused, setSpeechPaused] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const [pwaError, setPwaError] = useState<string | null>(null);
   const speechRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speechSessionRef = useRef<SpeechSession | null>(null);
+  const activeSpeechVoiceRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 2_500);
+  }, []);
+
+  const selectedVoice = useMemo(
+    () => chooseNarrationVoice(speechVoices, speechVoiceUri),
+    [speechVoiceUri, speechVoices],
+  );
 
   const loadNews = useCallback(async (manual = false) => {
     const controller = new AbortController();
@@ -882,9 +1209,19 @@ export default function TechTubeApp() {
     setLoadError(null);
     if (!manual) setLoading(true);
     try {
-      setPayload(await requestNews(controller.signal, manual));
+      const fresh = await requestNews(controller.signal, manual);
+      setPayload(fresh);
+      writeCachedNews(fresh);
+      setOffline(!navigator.onLine);
     } catch (error) {
-      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      const cached = readCachedNews();
+      if (cached) {
+        setPayload(cached);
+        setOffline(!navigator.onLine);
+        setLoadError(navigator.onLine
+          ? error instanceof Error ? error.message : "The latest refresh failed. Showing your cached stories."
+          : null);
+      } else if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
         setLoadError("The news scan took too long. Try refreshing again.");
       } else {
         setLoadError(error instanceof Error ? error.message : "The news scan failed.");
@@ -900,14 +1237,32 @@ export default function TechTubeApp() {
     let active = true;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 35_000);
+    const cached = readCachedNews();
+    if (cached) window.setTimeout(() => {
+      if (active) setPayload((current) => current ?? cached);
+    }, 0);
+    window.setTimeout(() => {
+      if (active) setOffline(!navigator.onLine);
+    }, 0);
     void requestNews(controller.signal)
       .then((data) => {
         if (!active) return;
         setLoadError(null);
         setPayload(data);
+        writeCachedNews(data);
+        setOffline(!navigator.onLine);
       })
       .catch((error: unknown) => {
         if (!active) return;
+        const fallback = cached ?? readCachedNews();
+        if (fallback) {
+          setPayload(fallback);
+          setOffline(!navigator.onLine);
+          setLoadError(navigator.onLine
+            ? error instanceof Error ? error.message : "The latest feed refresh failed."
+            : null);
+          return;
+        }
         setLoadError(
           controller.signal.aborted
             ? "The news scan took too long. Try refreshing again."
@@ -927,6 +1282,58 @@ export default function TechTubeApp() {
   }, []);
 
   useEffect(() => {
+    if (!authReady || onboardingComplete) return;
+    const timer = window.setTimeout(() => setOnboardingOpen(true), 0);
+    return () => window.clearTimeout(timer);
+  }, [authReady, onboardingComplete]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      try {
+        migrateLegacyProfileData(profileId);
+      } catch {
+        setStorageWarning("Some previous local data could not be moved into this profile.");
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [authReady, profileId]);
+
+  useEffect(() => {
+    const goOnline = () => {
+      setOffline(false);
+      showToast("Back online");
+      void loadNews(true);
+    };
+    const goOffline = () => {
+      setOffline(true);
+      showToast("Offline — showing cached stories");
+    };
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, [loadNews, showToast]);
+
+  useEffect(() => {
+    if (!("speechSynthesis" in window)) return;
+    const updateVoices = () => setSpeechVoices(rankNarrationVoices(window.speechSynthesis.getVoices()));
+    updateVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", updateVoices);
+    return () => window.speechSynthesis.removeEventListener("voiceschanged", updateVoices);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.style.colorScheme = theme;
   }, [theme]);
 
@@ -938,7 +1345,7 @@ export default function TechTubeApp() {
   }, []);
 
   useEffect(() => {
-    if (!explainTarget && !selectedVideo && !legalOpen) return;
+    if (!explainTarget && !selectedVideo && !legalOpen && !authOpen && !onboardingOpen) return;
     const previousOverflow = document.body.style.overflow;
     const previousFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
@@ -956,6 +1363,8 @@ export default function TechTubeApp() {
         setExplainTarget(null);
         setSelectedVideo(null);
         setLegalOpen(false);
+        setAuthOpen(false);
+        setOnboardingOpen(false);
       } else if (event.key === "Tab") {
         const elements = focusable();
         if (!elements.length) return;
@@ -976,17 +1385,32 @@ export default function TechTubeApp() {
       window.removeEventListener("keydown", closeOnEscape);
       previousFocus?.focus({ preventScroll: true });
     };
-  }, [explainTarget, legalOpen, selectedVideo]);
+  }, [authOpen, explainTarget, legalOpen, onboardingOpen, selectedVideo]);
 
   useEffect(() => () => {
+    speechRef.current = null;
+    speechSessionRef.current = null;
+    activeSpeechVoiceRef.current = null;
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   }, []);
 
   const articles = payload?.articles ?? EMPTY_ARTICLES;
   const videos = payload?.videos ?? EMPTY_VIDEOS;
   const savedIds = useMemo(() => new Set(bookmarks.map((article) => article.id)), [bookmarks]);
+  const likedArticleSet = useMemo(() => new Set(likedArticles), [likedArticles]);
   const savedVideoSet = useMemo(() => new Set(savedVideos.map((video) => video.id)), [savedVideos]);
   const likedVideoSet = useMemo(() => new Set(likedVideos.map((video) => video.id)), [likedVideos]);
+  const readingStreak = useMemo(() => {
+    const savedDays = new Set(readDays);
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    let streak = 0;
+    while (savedDays.has(today.toISOString().slice(0, 10))) {
+      streak += 1;
+      today.setUTCDate(today.getUTCDate() - 1);
+    }
+    return streak;
+  }, [readDays]);
   const videoActivity = useMemo(
     () => [...new Map(
       [...watchHistory, ...likedVideos, ...savedVideos].map((video) => [video.id, video]),
@@ -1023,24 +1447,15 @@ export default function TechTubeApp() {
         `${article.title} ${article.summary} ${article.source}`.toLowerCase().includes(needle),
       );
     }
-    list.sort((left, right) => {
-      const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
-      const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
-      return sortOrder === "newest" ? rightTime - leftTime : leftTime - rightTime;
-    });
-    return list;
-  }, [activeTab, articles, bookmarks, search, section, sortOrder, sourceFilter]);
+    return rankByTopicAffinity(list, interests, feedMode, sortOrder);
+  }, [activeTab, articles, bookmarks, feedMode, interests, search, section, sortOrder, sourceFilter]);
   const visibleVideos = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return [...videos]
+    const filtered = [...videos]
       .filter((video) => sourceFilter === "All sources" || video.source === sourceFilter)
-      .filter((video) => !needle || `${video.title} ${video.summary} ${video.source}`.toLowerCase().includes(needle))
-      .sort((left, right) => {
-        const leftTime = left.publishedAt ? Date.parse(left.publishedAt) : 0;
-        const rightTime = right.publishedAt ? Date.parse(right.publishedAt) : 0;
-        return sortOrder === "newest" ? rightTime - leftTime : leftTime - rightTime;
-      });
-  }, [search, sortOrder, sourceFilter, videos]);
+      .filter((video) => !needle || `${video.title} ${video.summary} ${video.source}`.toLowerCase().includes(needle));
+    return rankByTopicAffinity(filtered, interests, feedMode, sortOrder);
+  }, [feedMode, interests, search, sortOrder, sourceFilter, videos]);
 
   const setThemeAndPersist = (nextTheme: Theme) => {
     if (!persistTheme(nextTheme)) setStorageWarning("Browser storage is unavailable. Your theme may reset when you leave.");
@@ -1050,38 +1465,129 @@ export default function TechTubeApp() {
     if (!persistTextScale(nextScale)) setStorageWarning("Browser storage is unavailable. Your text size may reset when you leave.");
   };
 
+  const getCounts = (id: string): EngagementCounts => {
+    const stored = engagements[id];
+    return {
+      likes: stored?.likes ?? (likedArticleSet.has(id) || likedVideoSet.has(id) ? 1 : 0),
+      shares: stored?.shares ?? 0,
+      bookmarks: stored?.bookmarks ?? (savedIds.has(id) || savedVideoSet.has(id) ? 1 : 0),
+    };
+  };
+
+  const recordMetric = (id: string, metric: EngagementMetric, delta = 1) => {
+    const current = engagements[id] ?? getCounts(id);
+    const next = {
+      ...engagements,
+      [id]: { ...current, [metric]: Math.max(0, current[metric] + delta) },
+    };
+    if (!persistEngagements(next)) setStorageWarning("Activity could not be saved in this browser.");
+  };
+
+  const trackInterest = (text: string) => {
+    const matched = getTopicsForText(text);
+    if (!matched.length) return;
+    const next = { ...interests };
+    matched.forEach((topic) => { next[topic] = (next[topic] ?? 0) + 1; });
+    if (!persistInterests(next)) setStorageWarning("Topic preferences could not be saved in this browser.");
+  };
+
+  const recordArticleRead = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    if (!readDays.includes(today) && !persistReadDays([today, ...readDays].slice(0, 365))) {
+      setStorageWarning("Reading history could not be saved in this browser.");
+    }
+  };
+
   const toggleBookmark = (article: Article) => {
-    const next = savedIds.has(article.id)
+    const removing = savedIds.has(article.id);
+    const next = removing
       ? bookmarks.filter((saved) => saved.id !== article.id)
       : [article, ...bookmarks];
     if (persistBookmarks(next)) {
       setStorageWarning(null);
+      recordMetric(article.id, "bookmarks", removing ? -1 : 1);
+      if (!removing) trackInterest(`${article.title} ${article.summary}`);
+      showToast(removing ? "Removed from Bookmarks" : "Saved to Bookmarks");
     } else {
       setStorageWarning("Bookmarks could not be saved to this browser. They will remain until this tab closes.");
     }
+  };
+
+  const toggleArticleLike = (article: Article) => {
+    const removing = likedArticleSet.has(article.id);
+    const next = removing
+      ? likedArticles.filter((id) => id !== article.id)
+      : [article.id, ...likedArticles];
+    if (!persistLikedArticles(next)) {
+      setStorageWarning("Liked stories could not be saved in this browser.");
+      return;
+    }
+    recordMetric(article.id, "likes", removing ? -1 : 1);
+    if (!removing) trackInterest(`${article.title} ${article.summary}`);
+    showToast(removing ? "Removed story like" : "Story liked");
   };
 
   const toggleVideoCollection = (
     video: VideoStory,
     current: VideoStory[],
     persist: (value: VideoStory[]) => boolean,
+    metric: "likes" | "bookmarks",
   ) => {
-    const next = current.some((item) => item.id === video.id)
+    const removing = current.some((item) => item.id === video.id);
+    const next = removing
       ? current.filter((item) => item.id !== video.id)
       : [video, ...current];
-    if (persist(next)) setStorageWarning(null);
-    else setStorageWarning("Video activity could not be saved to this browser.");
+    if (persist(next)) {
+      setStorageWarning(null);
+      recordMetric(video.id, metric, removing ? -1 : 1);
+      if (!removing) trackInterest(`${video.title} ${video.summary}`);
+      showToast(removing
+        ? metric === "likes" ? "Removed video like" : "Removed from Bookmarks"
+        : metric === "likes" ? "Tech Shot liked" : "Saved to Bookmarks");
+    } else {
+      setStorageWarning("Video activity could not be saved to this browser.");
+    }
   };
 
-  const recordVideoWatch = (video: VideoStory) => {
+  const recordVideoWatch = useCallback((video: VideoStory) => {
+    if (watchHistory[0]?.id === video.id) return;
     const next = [video, ...watchHistory.filter((item) => item.id !== video.id)].slice(0, 30);
     if (!persistWatchHistory(next)) setStorageWarning("Watch history could not be saved to this browser.");
-  };
+  }, [persistWatchHistory, watchHistory]);
 
   const openVideo = (video: VideoStory) => {
     recordVideoWatch(video);
     setSelectedVideo(video);
   };
+
+  const requestAccountSync = () => {
+    if (!user) {
+      setAuthDestination("stay");
+      setAuthOpen(true);
+      return;
+    }
+    void syncProfile({
+      bookmarks,
+      likedArticles,
+      savedVideos,
+      likedVideos,
+      interests,
+      engagements,
+    }).then((synced) => {
+      showToast(synced
+        ? "Bookmarks and preferences synced"
+        : "Saved locally — connect an account provider to sync across devices");
+    }).catch(() => {
+      showToast("Sync failed — your local data is safe");
+    });
+  };
+
+  useEffect(() => {
+    if (!user || usesLocalFallback) return;
+    void syncProfile({ interests }).catch(() => {
+      showToast("Topic sync failed; your preferences remain local");
+    });
+  }, [interests, showToast, syncProfile, user, usesLocalFallback]);
 
   const explainVideo = (video: VideoStory) => {
     setSelectedVideo(null);
@@ -1097,30 +1603,59 @@ export default function TechTubeApp() {
     });
   };
 
-  const speakText = (text: string, id: string) => {
+  const speakText = (
+    text: string,
+    id: string,
+    label = "Reading story",
+    rateOverride?: number,
+    resumeAt = 0,
+  ) => {
     if (!("speechSynthesis" in window)) {
       setLoadError("Text-to-speech is not available in this browser.");
       return;
     }
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = speechRate;
+    const startAt = Math.max(0, Math.min(resumeAt, text.length));
+    const utterance = new SpeechSynthesisUtterance(text.slice(startAt));
+    utterance.rate = rateOverride ?? speechRate;
+    utterance.pitch = 1.03;
+    const narrationVoice = chooseNarrationVoice(
+      window.speechSynthesis.getVoices(),
+      speechVoiceUri,
+    );
+    utterance.voice = narrationVoice;
+    activeSpeechVoiceRef.current = narrationVoice?.name ?? null;
     utterance.onstart = () => {
       if (speechRef.current !== utterance) return;
       setSpeakingId(id);
+      setSpeechLabel(label);
       setSpeechPaused(false);
       setLoadError(null);
     };
+    utterance.onboundary = (event) => {
+      if (speechRef.current !== utterance) return;
+      const currentSession = speechSessionRef.current;
+      if (!currentSession || currentSession.id !== id) return;
+      const offset = Number.isFinite(event.charIndex) ? event.charIndex : 0;
+      currentSession.resumeAt = Math.min(text.length, startAt + Math.max(0, offset));
+    };
     utterance.onend = () => {
       if (speechRef.current !== utterance) return;
+      speechRef.current = null;
+      speechSessionRef.current = null;
+      activeSpeechVoiceRef.current = null;
       setSpeakingId(null);
       setSpeechPaused(false);
     };
     utterance.onerror = () => {
       if (speechRef.current !== utterance) return;
+      speechRef.current = null;
+      speechSessionRef.current = null;
+      activeSpeechVoiceRef.current = null;
       setSpeakingId(null);
       setSpeechPaused(false);
     };
     window.speechSynthesis.cancel();
+    speechSessionRef.current = { text, id, label, resumeAt: startAt };
     speechRef.current = utterance;
     window.speechSynthesis.speak(utterance);
   };
@@ -1138,9 +1673,30 @@ export default function TechTubeApp() {
 
   const stopSpeech = () => {
     speechRef.current = null;
+    speechSessionRef.current = null;
+    activeSpeechVoiceRef.current = null;
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     setSpeakingId(null);
+    setSpeechLabel("Reading story");
     setSpeechPaused(false);
+  };
+
+  const cycleSpeechSpeed = () => {
+    const speeds = [1, 1.25, 1.5];
+    const currentIndex = speeds.indexOf(speechRate);
+    const next = speeds[(currentIndex + 1) % speeds.length];
+    changeSpeechSpeed(next);
+  };
+
+  const changeSpeechSpeed = (next: number) => {
+    if (!persistSpeechRate(next)) {
+      setStorageWarning("Browser storage is unavailable. Speech speed may reset when you leave.");
+      return;
+    }
+    const session = speechSessionRef.current;
+    if (speakingId && session) {
+      speakText(session.text, session.id, session.label, next, session.resumeAt);
+    }
   };
 
   const playMorningTopFive = () => {
@@ -1149,7 +1705,7 @@ export default function TechTubeApp() {
     const script = `Your TechTube morning top five. ${topFive
       .map((article, index) => `Number ${index + 1}. ${article.title}. ${article.summary}`)
       .join(". ")}`;
-    speakText(script, "morning-top-five");
+    speakText(script, "morning-top-five", "Morning Top 5");
   };
 
   const explainKey = (article: Article, language: ExplanationLanguage) =>
@@ -1200,22 +1756,27 @@ export default function TechTubeApp() {
     const explanation = explanations[explainKey(article, explainLanguage)];
     const text = `${article.title}\n${article.link}${explanation ? `\n\n${explanation}` : ""}`;
     try {
-      if (navigator.share) {
-        await navigator.share({
+      const nativeShare: unknown = Reflect.get(navigator, "share");
+      if (typeof nativeShare === "function") {
+        await Reflect.apply(nativeShare, navigator, [{
           title: article.title,
           text: explanation ? `${article.title}\n\n${explanation}` : article.title,
           url: article.link,
-        });
+        }]);
       } else {
         await navigator.clipboard.writeText(text);
       }
+      recordMetric(article.id, "shares");
       setShareFeedback(article.id);
+      showToast(typeof nativeShare === "function" ? "Story shared" : "Link copied");
       window.setTimeout(() => setShareFeedback((current) => current === article.id ? null : current), 2_000);
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") return;
       try {
         await navigator.clipboard.writeText(text);
+        recordMetric(article.id, "shares");
         setShareFeedback(article.id);
+        showToast("Link copied");
         window.setTimeout(() => setShareFeedback(null), 2_000);
       } catch {
         setLoadError("Sharing is unavailable. Copy the article link from its source page.");
@@ -1225,18 +1786,23 @@ export default function TechTubeApp() {
 
   const shareVideo = async (video: VideoStory) => {
     try {
-      if (navigator.share) {
-        await navigator.share({ title: video.title, text: `${video.title} · ${video.source}`, url: video.link });
+      const nativeShare: unknown = Reflect.get(navigator, "share");
+      if (typeof nativeShare === "function") {
+        await Reflect.apply(nativeShare, navigator, [{ title: video.title, text: `${video.title} · ${video.source}`, url: video.link }]);
       } else {
         await navigator.clipboard.writeText(`${video.title}\n${video.link}`);
       }
+      recordMetric(video.id, "shares");
       setShareFeedback(video.id);
+      showToast(typeof nativeShare === "function" ? "Video shared" : "Link copied");
       window.setTimeout(() => setShareFeedback((current) => current === video.id ? null : current), 2_000);
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") return;
       try {
         await navigator.clipboard.writeText(`${video.title}\n${video.link}`);
+        recordMetric(video.id, "shares");
         setShareFeedback(video.id);
+        showToast("Link copied");
         window.setTimeout(() => setShareFeedback(null), 2_000);
       } catch {
         setLoadError("Sharing is unavailable. Open the video on YouTube to copy its link.");
@@ -1244,7 +1810,86 @@ export default function TechTubeApp() {
     }
   };
 
+  const toggleOnboardingTopic = (topic: TopicId) => {
+    setOnboardingSelection((current) => {
+      const next = new Set(current);
+      if (next.has(topic)) next.delete(topic);
+      else next.add(topic);
+      return next;
+    });
+  };
+
+  const finishOnboarding = (skip = false) => {
+    const initialScores = skip
+      ? interests
+      : Object.fromEntries([...onboardingSelection].map((topic) => [topic, 3])) as TopicScores;
+    const topicsSaved = persistInterests(initialScores);
+    const completionSaved = persistOnboardingComplete(true);
+    if (!topicsSaved || !completionSaved) {
+      setStorageWarning("Personalization could not be saved in this browser.");
+    }
+    setOnboardingOpen(false);
+    if (!skip && onboardingSelection.size) {
+      setFeedMode("for-you");
+      showToast("Your feed is ready");
+    }
+  };
+
+  const finishAuth = (signedInUser: { name: string }) => {
+    setAuthOpen(false);
+    if (authDestination === "profile") setSection("profile");
+    showToast(`Welcome, ${signedInUser.name}`);
+  };
+
+  const handleSignOut = () => {
+    void signOut().then(() => {
+      setSection("home");
+      showToast("Signed out. Your local bookmarks are still here.");
+    }).catch(() => showToast("Could not sign out. Your local data is safe."));
+  };
+
+  const resetLocalTestData = () => {
+    try {
+      const appKeys = Array.from(
+        { length: window.localStorage.length },
+        (_, index) => window.localStorage.key(index),
+      ).filter((key): key is string => key !== null && /^(tech-radar:|techtube:)/.test(key));
+      appKeys.forEach((key) => window.localStorage.removeItem(key));
+      window.location.reload();
+    } catch {
+      setStorageWarning("Local test data could not be reset. Check this browser’s storage permissions.");
+    }
+  };
+
+  const handlePilotFeedback = async () => {
+    const report = [
+      "TechTube 10-Day Pilot Feedback / Bug Report",
+      `App version: ${APP_VERSION}`,
+      `Current tab: ${section === "tech-shots" ? "Tech Shots" : section.replace("-", " ")}`,
+      `Device/browser: ${navigator.userAgent}`,
+      `Platform: ${navigator.platform || "Not reported"}`,
+      `Viewport: ${window.screen.width} × ${window.screen.height} @ ${window.devicePixelRatio || 1}x`,
+      `Network: ${navigator.onLine ? "Online" : "Offline"}`,
+      `Active TTS voice: ${(speakingId ? activeSpeechVoiceRef.current : null) ?? selectedVoice?.name ?? "Browser default / unavailable"}`,
+    ].join("\n");
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(report);
+      showToast("Pilot report copied. Send it to support@techtube.app");
+    } catch {
+      const subject = encodeURIComponent(`TechTube pilot report · v${APP_VERSION}`);
+      const body = encodeURIComponent(report);
+      window.location.href = `mailto:support@techtube.app?subject=${subject}&body=${body}`;
+    }
+  };
+
   const openSection = (nextSection: Section) => {
+    if (nextSection !== section && speechSessionRef.current) stopSpeech();
+    if (nextSection === "profile" && !user) {
+      setAuthDestination("profile");
+      setAuthOpen(true);
+      return;
+    }
     setSection(nextSection);
     if (nextSection === "home") setActiveTab("All");
   };
@@ -1254,6 +1899,7 @@ export default function TechTubeApp() {
     { id: "tech-shots", label: "Tech Shots", icon: Clapperboard },
     { id: "ai-tools", label: "AI Tools", icon: Sparkles },
     { id: "saved", label: "Saved", icon: Bookmark },
+    { id: "profile", label: "Profile", icon: UserRound },
     { id: "settings", label: "Settings", icon: Settings },
   ];
 
@@ -1338,6 +1984,11 @@ export default function TechTubeApp() {
         </header>
 
         <main className="main-content">
+          {offline && (
+            <div className="offline-banner" role="status">
+              <span className="offline-dot" /> Offline Mode — showing cached stories and saved items
+            </div>
+          )}
           <section className="welcome-row">
             <div className="welcome-copy">
               <div className="eyebrow"><span className="live-indicator" /> DAILY INTELLIGENCE · {payload?.activeSources.length ?? 0} SOURCES</div>
@@ -1378,9 +2029,12 @@ export default function TechTubeApp() {
                 aria-live="polite"
               >
                 <span className="speech-wave"><i /><i /><i /><i /></span>
-                <span className="speech-label">{speakingId === "morning-top-five" ? "Morning Top 5" : "Reading story"}</span>
+                <span className="speech-label">{speechLabel}</span>
                 <button className="speech-control" onClick={toggleSpeechPlayback} aria-label={speechPaused ? "Resume speech" : "Pause speech"}>
                   {speechPaused ? <Play size={16} /> : <Pause size={16} />}
+                </button>
+                <button className="speech-speed-button" onClick={cycleSpeechSpeed} aria-label={`Speech speed ${speechRate === 1.25 ? "1.25" : speechRate === 1.5 ? "1.5" : "1"} times. Change speed`}>
+                  {speechRate === 1.25 ? "1.25×" : speechRate === 1.5 ? "1.5×" : "1×"}
                 </button>
                 <button className="speech-control" onClick={stopSpeech} aria-label="Stop speech"><X size={16} /></button>
               </motion.div>
@@ -1398,6 +2052,14 @@ export default function TechTubeApp() {
             <>
               {!isSavedView && (
                 <>
+                  <div className="feed-mode-toggle" role="group" aria-label="Feed order">
+                    <button className={feedMode === "for-you" ? "feed-mode-active" : ""} onClick={() => setFeedMode("for-you")} aria-pressed={feedMode === "for-you"}>
+                      <Sparkles size={15} /> For You
+                    </button>
+                    <button className={feedMode === "latest" ? "feed-mode-active" : ""} onClick={() => setFeedMode("latest")} aria-pressed={feedMode === "latest"}>
+                      <Activity size={15} /> Latest
+                    </button>
+                  </div>
                   <section className="trending-section" aria-labelledby="trending-title">
                     <div className="section-heading">
                       <div>
@@ -1418,6 +2080,7 @@ export default function TechTubeApp() {
                             rel="noopener noreferrer"
                             key={article.id}
                             role="listitem"
+                            onClick={recordArticleRead}
                             initial={reduceMotion ? false : { opacity: 0, x: 16 }}
                             animate={{ opacity: 1, x: 0 }}
                             transition={{ delay: index * 0.045 }}
@@ -1430,6 +2093,11 @@ export default function TechTubeApp() {
                             <span className="trending-time">
                               <span>{relativeTime(article.publishedAt)}</span>
                               <span>Read Full Article on {article.source} ↗</span>
+                            </span>
+                            <span className="trending-engagement">
+                              <Heart size={12} /> {getCounts(article.id).likes}
+                              <Share2 size={12} /> {getCounts(article.id).shares}
+                              <Bookmark size={12} /> {getCounts(article.id).bookmarks}
                             </span>
                           </motion.a>
                         ))}
@@ -1462,7 +2130,17 @@ export default function TechTubeApp() {
                       </div>
                       <div className="video-grid">
                         {visibleVideos.slice(0, 2).map((video) => (
-                          <VideoCard key={video.id} video={video} onPlay={() => openVideo(video)} />
+                          <VideoCard
+                            key={video.id}
+                            video={video}
+                            onPlay={() => openVideo(video)}
+                            counts={getCounts(video.id)}
+                            liked={likedVideoSet.has(video.id)}
+                            saved={savedVideoSet.has(video.id)}
+                            onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")}
+                            onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")}
+                            onShare={() => void shareVideo(video)}
+                          />
                         ))}
                       </div>
                     </section>
@@ -1522,6 +2200,9 @@ export default function TechTubeApp() {
                   <div className="eyebrow"><BookmarkCheck size={14} /> YOUR READING LIST</div>
                   <h2>Saved for later<span>.</span></h2>
                   <p>Your stories stay on this device, ready when you are.</p>
+                  <button className="button-secondary sync-button" onClick={requestAccountSync}>
+                    <CloudUpload size={16} /> {user ? "Sync bookmarks & likes" : "Sign in to sync"}
+                  </button>
                 </section>
               )}
 
@@ -1543,7 +2224,19 @@ export default function TechTubeApp() {
                 ) : activeTab === "Videos" ? (
                   visibleVideos.length ? (
                     <div className="video-grid">
-                      {visibleVideos.map((video) => <VideoCard key={video.id} video={video} onPlay={() => openVideo(video)} />)}
+                      {visibleVideos.map((video) => (
+                        <VideoCard
+                          key={video.id}
+                          video={video}
+                          onPlay={() => openVideo(video)}
+                          counts={getCounts(video.id)}
+                          liked={likedVideoSet.has(video.id)}
+                          saved={savedVideoSet.has(video.id)}
+                          onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")}
+                          onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")}
+                          onShare={() => void shareVideo(video)}
+                        />
+                      ))}
                     </div>
                   ) : (
                     <div className="empty-panel">
@@ -1560,10 +2253,14 @@ export default function TechTubeApp() {
                           key={article.id}
                           article={article}
                           saved={savedIds.has(article.id)}
+                          liked={likedArticleSet.has(article.id)}
+                          counts={getCounts(article.id)}
                           speaking={speakingId === article.id}
                           feedback={shareFeedback === article.id}
                           reducedMotion={Boolean(reduceMotion)}
                           onSave={() => toggleBookmark(article)}
+                          onLike={() => toggleArticleLike(article)}
+                          onRead={recordArticleRead}
                           onExplain={() => openExplanation(article)}
                           onListen={() => {
                             if (speakingId === article.id) toggleSpeechPlayback();
@@ -1572,6 +2269,7 @@ export default function TechTubeApp() {
                               speakText(
                                 `${article.title}. ${article.summary}${explanation ? `. Simple explanation. ${explanation}` : ""}`,
                                 article.id,
+                                explanation ? "AI summary" : "Reading story",
                               );
                             }
                           }}
@@ -1605,7 +2303,19 @@ export default function TechTubeApp() {
                   </div>
                   {videoActivity.length ? (
                     <div className="video-grid">
-                      {videoActivity.map((video) => <VideoCard key={video.id} video={video} onPlay={() => openVideo(video)} />)}
+                      {videoActivity.map((video) => (
+                        <VideoCard
+                          key={video.id}
+                          video={video}
+                          onPlay={() => openVideo(video)}
+                          counts={getCounts(video.id)}
+                          liked={likedVideoSet.has(video.id)}
+                          saved={savedVideoSet.has(video.id)}
+                          onLike={() => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")}
+                          onSave={() => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")}
+                          onShare={() => void shareVideo(video)}
+                        />
+                      ))}
                     </div>
                   ) : (
                     <div className="empty-panel">
@@ -1628,10 +2338,12 @@ export default function TechTubeApp() {
               videos={videos}
               likedIds={likedVideoSet}
               savedIds={savedVideoSet}
-              onLike={(video) => toggleVideoCollection(video, likedVideos, persistLikedVideos)}
-              onSave={(video) => toggleVideoCollection(video, savedVideos, persistSavedVideos)}
+              getCounts={getCounts}
+              onLike={(video) => toggleVideoCollection(video, likedVideos, persistLikedVideos, "likes")}
+              onSave={(video) => toggleVideoCollection(video, savedVideos, persistSavedVideos, "bookmarks")}
               onShare={(video) => void shareVideo(video)}
               onListen={(video) => speakText(`${video.title}. ${video.summary}`, `video:${video.id}`)}
+              onExplain={explainVideo}
               onWatch={recordVideoWatch}
               onExit={() => openSection("home")}
             />
@@ -1664,6 +2376,33 @@ export default function TechTubeApp() {
                 </article>
               </div>
             </section>
+          ) : section === "profile" && user ? (
+            <section className="special-section profile-section">
+              <div className="eyebrow"><UserRound size={14} /> YOUR TECHTUBE PROFILE</div>
+              <h2>{user.name}<span>.</span></h2>
+              <p className="special-intro">{usesLocalFallback
+                ? "Local Device Account (Test Mode — saved on this browser)"
+                : `${user.email} · Connected account`}</p>
+              <div className="profile-stats">
+                <article><BookmarkCheck size={19} /><strong>{bookmarks.length + savedVideos.length}</strong><span>Saved items</span></article>
+                <article><Heart size={19} /><strong>{likedArticles.length + likedVideos.length}</strong><span>Liked stories &amp; shots</span></article>
+                <article><Activity size={19} /><strong>{readingStreak}</strong><span>Day reading streak</span></article>
+              </div>
+              <div className="profile-account-card">
+                <div>
+                  <strong>{usesLocalFallback ? "Local Device Account (Test Mode — saved on this browser)" : "Account connected"}</strong>
+                  <p>{usesLocalFallback
+                    ? "This test profile is stored only in this browser. It does not authenticate with Google or verify an email address."
+                    : "Your account provider can sync preferences, saved stories, and engagement."}</p>
+                </div>
+                <button className="button-secondary" onClick={requestAccountSync}>
+                  <CloudUpload size={16} /> Sync data
+                </button>
+              </div>
+              <button className="button-secondary profile-signout" onClick={handleSignOut}>
+                <LogOut size={16} /> Sign out
+              </button>
+            </section>
           ) : (
             <section className="special-section settings-section">
               <div className="eyebrow"><Settings size={14} /> YOUR TECHTUBE</div>
@@ -1685,11 +2424,35 @@ export default function TechTubeApp() {
                   <label className="setting-choice">
                     <Volume2 size={16} />
                     <select value={speechRate} onChange={(event) => {
-                      if (!persistSpeechRate(Number(event.target.value))) setStorageWarning("Browser storage is unavailable. Speech speed may reset when you leave.");
+                      changeSpeechSpeed(Number(event.target.value));
                     }} aria-label="Speech playback speed">
-                      <option value={1}>1×</option><option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
+                      <option value={0.98}>1× · Natural</option><option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
                     </select>
                   </label>
+                </div>
+                <div className="settings-row voice-settings-row">
+                  <div><strong>Narration voice</strong><span>Recommended female voice · default rate 0.98, pitch 1.03.</span></div>
+                  <div className="voice-picker">
+                    <label className="setting-choice">
+                      <span className="sr-only">Choose narration voice</span>
+                      <select
+                        value={selectedVoice?.voiceURI ?? ""}
+                        onChange={(event) => {
+                          if (!persistSpeechVoiceUri(event.target.value)) setStorageWarning("Voice preference could not be saved in this browser.");
+                        }}
+                      >
+                        <option value="">Automatic · Recommended</option>
+                        {speechVoices.map((voice) => (
+                          <option key={voice.voiceURI} value={voice.voiceURI}>
+                            {voiceAccent(voice)} — {voice.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button className="button-secondary voice-preview" onClick={() => speakText("Hello. This is your TechTube narration preview.", "voice-preview", "Voice preview")}>
+                      <Play size={14} /> Preview
+                    </button>
+                  </div>
                 </div>
                 <div className="settings-row">
                   <div><strong>Explanation language</strong><span>Used by the Gemini story translator.</span></div>
@@ -1719,6 +2482,20 @@ export default function TechTubeApp() {
                   </label>
                 </div>
               </div>
+              {usesLocalFallback && (
+                <div className="pilot-test-card">
+                  <div>
+                    <strong>Local Device Account (Test Mode — saved on this browser)</strong>
+                    <p>Your pilot activity stays on this device. Reset removes TechTube bookmarks, likes, history, preferences, and local profile data from this browser.</p>
+                  </div>
+                  <button className="button-secondary" onClick={resetLocalTestData}>
+                    <RefreshCw size={15} /> Reset Local Test Data
+                  </button>
+                </div>
+              )}
+              <button className="button-secondary pilot-feedback-button" onClick={() => void handlePilotFeedback()}>
+                <Share2 size={16} /> 10-Day Test Feedback / Report Bug
+              </button>
               <button className="legal-card" onClick={() => setLegalOpen(true)}>
                 <span className="legal-card-icon"><ShieldCheck size={20} /></span>
                 <span className="legal-card-copy">
@@ -1749,7 +2526,7 @@ export default function TechTubeApp() {
       </div>
 
       <AnimatePresence>
-        {shareFeedback && (
+        {toastMessage && (
           <motion.div
             className="share-toast"
             role="status"
@@ -1757,10 +2534,28 @@ export default function TechTubeApp() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
           >
-            Shared or copied to clipboard
+            {toastMessage}
           </motion.div>
         )}
       </AnimatePresence>
+
+      {authOpen && (
+        <AuthSheet
+          onClose={() => setAuthOpen(false)}
+          onEmail={signInWithEmail}
+          onGoogle={signInWithGoogle}
+          onComplete={finishAuth}
+          usesLocalFallback={usesLocalFallback}
+        />
+      )}
+      {onboardingOpen && (
+        <InterestOnboarding
+          selected={onboardingSelection}
+          onToggle={toggleOnboardingTopic}
+          onComplete={() => finishOnboarding()}
+          onSkip={() => finishOnboarding(true)}
+        />
+      )}
 
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
         {navItems.map((item) => {
