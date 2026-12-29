@@ -12,6 +12,8 @@ type EmbeddingRequest = {
   tasteEmbedding?: unknown;
 };
 
+const EMBEDDING_MODEL = "gemini-embedding-2";
+
 function jsonResponse(body: object, status = 200) {
   return NextResponse.json(body, {
     status,
@@ -60,7 +62,7 @@ export async function POST(request: Request) {
 
   try {
     const response = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
+      `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent`,
       {
         method: "POST",
         headers: {
@@ -68,16 +70,23 @@ export async function POST(request: Request) {
           "x-goog-api-key": apiKey,
         },
         body: JSON.stringify({
-          model: "models/gemini-embedding-001",
-          content: { parts: [{ text: body.text }] },
-          taskType: "RETRIEVAL_DOCUMENT",
+          model: `models/${EMBEDDING_MODEL}`,
+          content: { parts: [{ text: `title: none | text: ${body.text}` }] },
           outputDimensionality: 768,
         }),
         signal: AbortSignal.timeout(20_000),
         cache: "no-store",
       },
     );
-    if (!response.ok) return jsonResponse({ error: `Gemini embeddings returned HTTP ${response.status}.` }, 502);
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 4_000);
+      console.error("[api/recommendations/embedding] Gemini embedContent failed", {
+        model: EMBEDDING_MODEL,
+        status: response.status,
+        detail,
+      });
+      return jsonResponse({ error: `Gemini embeddings returned HTTP ${response.status}.` }, 502);
+    }
     const result = await response.json() as { embedding?: { values?: unknown } };
     const embedding = result.embedding?.values;
     if (
@@ -146,12 +155,16 @@ export async function POST(request: Request) {
 
     return jsonResponse({
       embedding,
-      model: "gemini-embedding-001",
+      model: EMBEDDING_MODEL,
       synced,
       syncStatus,
       ...(syncError ? { syncError } : {}),
     });
-  } catch {
+  } catch (error) {
+    console.error("[api/recommendations/embedding] Gemini embedding request failed", {
+      model: EMBEDDING_MODEL,
+      detail: error instanceof Error ? error.message : "Unknown Gemini error",
+    });
     return jsonResponse({ error: "The embedding provider could not be reached." }, 502);
   }
 }
